@@ -1,0 +1,4 @@
+# Deliberately empty: this directory is a STANDALONE project with its own git
+# repo and dependency tree. It must never join the parent deepseek-harness
+# pnpm workspace, so its installs run with `--ignore-workspace` or from here.
+packages: []

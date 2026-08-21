@@ -1,0 +1,25 @@
+{
+  "name": "dsh-notification",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Notification plugin (System / Email / Telegram) for the DeepSeek Harness — standalone MVP. See notification-plugin-research.md for the design.",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run",
+    "demo:notify": "node --import tsx src/demo/demo.ts",
+    "demo:telegram": "node --import tsx src/demo/telegram-demo.ts"
+  },
+  "dependencies": {
+    "grammy": "^1.34.1"
+  },
+  "devDependencies": {
+    "tsx": "^4.19.2",
+    "typescript": "^5.6.3",
+    "vitest": "^2.1.8"
+  }
+}

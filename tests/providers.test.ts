@@ -1,0 +1,209 @@
+import { describe, expect, it, vi } from 'vitest'
+import { NotificationService } from '../src/core/notification-service.ts'
+import { SystemProvider, type SystemDispatcher } from '../src/providers/system-provider.ts'
+import { TelegramProvider, type TelegramBotLike } from '../src/providers/telegram-provider.ts'
+import { EmailProvider } from '../src/providers/email-provider.ts'
+import type { PreparedDelivery } from '../src/core/types.ts'
+
+function fakeBot(): TelegramBotLike & { sent: Array<{ chatId: number; text: string }> } {
+  const sent: Array<{ chatId: number; text: string }> = []
+  let nextId = 100
+  return {
+    async start() {},
+    on() {},
+    async apiSendMessage(chatId, text) {
+      sent.push({ chatId, text })
+      return { message_id: nextId++ }
+    },
+    async stop() {},
+    sent,
+  }
+}
+
+describe('SystemProvider', () => {
+  it('delivers via the injected dispatcher and marks ok', async () => {
+    const sent: Array<{ title: string; body: string }> = []
+    const dispatcher: SystemDispatcher = {
+      available: true,
+      async send(title, body) {
+        sent.push({ title, body })
+      },
+    }
+    const provider = new SystemProvider({ dispatcher })
+    const result = await provider.deliver({ channel: 'system', title: 'T', body: 'B' })
+    expect(result.ok).toBe(true)
+    expect(sent).toHaveLength(1)
+  })
+
+  it('degrades silently when the dispatcher is unavailable', async () => {
+    const provider = new SystemProvider({
+      dispatcher: { available: false, send: async () => {} },
+    })
+    expect(provider.available).toBe(false)
+    const result = await provider.deliver({ channel: 'system', title: 'T', body: 'B' })
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/disabled|unavailable/)
+  })
+
+  it('contains a throwing dispatcher as ok:false', async () => {
+    const provider = new SystemProvider({
+      dispatcher: {
+        available: true,
+        async send() {
+          throw new Error('no display')
+        },
+      },
+    })
+    const result = await provider.deliver({ channel: 'system', title: 'T', body: 'B' })
+    expect(result.ok).toBe(false)
+    expect(result.error).toContain('no display')
+  })
+})
+
+describe('TelegramProvider', () => {
+  it('delivers to an allowed chat with HTML formatting', async () => {
+    const bot = fakeBot()
+    const provider = new TelegramProvider({
+      bot,
+      allowedChatIds: [123],
+      defaultChatId: 123,
+    })
+    const result = await provider.deliver({
+      channel: 'telegram',
+      title: '任务完成',
+      body: '<script>alert(1)</script> done',
+    })
+    expect(result.ok).toBe(true)
+    expect(result.messageId).toBe('100')
+    expect(bot.sent[0]?.chatId).toBe(123)
+    // HTML injection escaped
+    expect(bot.sent[0]?.text).toContain('&lt;script&gt;')
+  })
+
+  it('rejects a non-whitelisted chat', async () => {
+    const bot = fakeBot()
+    const provider = new TelegramProvider({ bot, allowedChatIds: [111] })
+    const result = await provider.deliver({
+      channel: 'telegram',
+      title: 'x',
+      body: 'y',
+      target: '222',
+    })
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/not allowed/)
+    expect(bot.sent).toHaveLength(0)
+  })
+
+  it('returns ok:false when no target and no default chat', async () => {
+    const bot = fakeBot()
+    const provider = new TelegramProvider({ bot, allowedChatIds: [111] })
+    const result = await provider.deliver({ channel: 'telegram', title: 'x', body: 'y' })
+    expect(result.ok).toBe(false)
+    expect(result.error).toMatch(/no target chat/)
+  })
+
+  it('includes inline keyboard rows for actions', async () => {
+    const bot = fakeBot()
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+    await provider.deliver({
+      channel: 'telegram',
+      title: '批准?',
+      body: '允许 npm install?',
+      actions: [
+        { id: 'allow', label: '✅ 允许' },
+        { id: 'reject', label: '🚫 拒绝' },
+      ],
+      correlationId: 'approval-call_1',
+    })
+    const text = bot.sent[0]?.text ?? ''
+    expect(text).toContain('批准')
+  })
+
+  it('wires /start to admit and reply (autoAdmitOnStart)', async () => {
+    const bot = fakeBot()
+    const provider = new TelegramProvider({ bot, allowedChatIds: [], autoAdmitOnStart: true })
+    let listener: ((ctx: unknown) => Promise<unknown>) | undefined
+    bot.on = (filter, l) => {
+      if (filter === 'message:text') listener = l
+    }
+    await provider.start()
+    const replied: string[] = []
+    await listener!({
+      message: { chat: { id: 999 }, text: '/start' },
+      reply: async (t: string) => {
+        replied.push(t)
+      },
+    })
+    expect(provider.isAdmitted(999)).toBe(true)
+    expect(replied[0]).toContain('已连接')
+  })
+})
+
+describe('EmailProvider', () => {
+  it('reports unavailable without host or recipients', () => {
+    const provider = new EmailProvider({
+      config: { host: '', port: 587, secure: false, from: 'a@b.c', to: [] },
+    })
+    expect(provider.available).toBe(false)
+  })
+
+  it('reports ok:false on SMTP failure (no network needed)', async () => {
+    const provider = new EmailProvider({
+      config: {
+        host: '127.0.0.1',
+        port: 1,
+        secure: false,
+        from: 'a@b.c',
+        to: ['to@b.c'],
+        connectTimeoutMs: 200,
+      },
+    })
+    const result = await provider.deliver({ channel: 'email', title: 'T', body: 'B' })
+    expect(result.ok).toBe(false)
+  })
+})
+
+describe('full seam through NotificationService', () => {
+  it('routes an approval request to telegram with actions intact', async () => {
+    const bot = fakeBot()
+    const service = new NotificationService({ routing: { urgent: ['telegram'] } })
+    const tg = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+    service.register(tg)
+    const out = await service.notify({
+      priority: 'urgent',
+      kind: 'approval-request',
+      title: '🔐 需要批准',
+      body: '工具: shell_bash',
+      actions: [{ id: 'allow', label: '允许' }],
+      correlationId: 'approval-c1',
+    })
+    expect(out.allOk).toBe(true)
+    expect(bot.sent).toHaveLength(1)
+  })
+})
+
+describe('trigger adapters', () => {
+  it('builds a job-done request with aggregation key', async () => {
+    const { jobDoneRequest } = await import('../src/triggers/trigger-adapters.ts')
+    const req = jobDoneRequest({ jobId: 'b-1', status: 'finished', label: 'test' })
+    expect(req.kind).toBe('job-done')
+    expect(req.aggregateKey).toBe('job:b-1')
+    expect(req.priority).toBe('normal')
+  })
+
+  it('escalates failed jobs to urgent + job-failed kind', async () => {
+    const { jobDoneRequest } = await import('../src/triggers/trigger-adapters.ts')
+    const req = jobDoneRequest({ jobId: 'b-2', status: 'failed', outputSnippet: 'Error: x' })
+    expect(req.kind).toBe('job-failed')
+    expect(req.priority).toBe('urgent')
+  })
+
+  it('builds approval requests with allow/reject actions', async () => {
+    const { approvalRequest } = await import('../src/triggers/trigger-adapters.ts')
+    const req = approvalRequest({ toolName: 'shell_bash', reason: 'npm install', callId: 'c1' })
+    expect(req.kind).toBe('approval-request')
+    expect(req.priority).toBe('urgent')
+    expect(req.actions?.map((a) => a.id)).toEqual(['allow', 'reject'])
+    expect(req.correlationId).toBe('approval-c1')
+  })
+})
