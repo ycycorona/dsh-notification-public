@@ -7,3 +7,6 @@
 
     - id: notification-triggers
       name: 'dsh-notification/notification-triggers'
+
+    - id: notification-session-trigger
+      name: 'dsh-notification/notification-session-trigger'

@@ -19,6 +19,10 @@
       "types": "./lib/plugin/notification-triggers.d.ts",
       "default": "./lib/plugin/notification-triggers.js"
     },
+    "./notification-session-trigger": {
+      "types": "./lib/plugin/notification-session-trigger.d.ts",
+      "default": "./lib/plugin/notification-session-trigger.js"
+    },
     "./cordis.patch.yml": "./cordis.patch.yml",
     "./package.json": "./package.json"
   },

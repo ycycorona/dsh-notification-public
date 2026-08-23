@@ -28,15 +28,17 @@ describe('dsh-notification bundle', () => {
     expect(Array.isArray(parsed)).toBe(true)
 
     const rows = parsed.flatMap((patch) => patch.insert ?? [])
-    expect(rows.map((row) => row.id)).toEqual(['notifications', 'notification-triggers'])
+    expect(rows.map((row) => row.id)).toEqual(['notifications', 'notification-triggers', 'notification-session-trigger'])
     expect(rows.find((row) => row.id === 'notifications')?.name).toBe('dsh-notification/notification-local')
     expect(rows.find((row) => row.id === 'notification-triggers')?.name).toBe('dsh-notification/notification-triggers')
+    expect(rows.find((row) => row.id === 'notification-session-trigger')?.name).toBe('dsh-notification/notification-session-trigger')
   })
 
   it('exports the plugin subpaths the patch references', () => {
     const exports = manifest().exports ?? {}
     expect(exports).toHaveProperty('./notification-local')
     expect(exports).toHaveProperty('./notification-triggers')
+    expect(exports).toHaveProperty('./notification-session-trigger')
     expect(exports).toHaveProperty('./cordis.patch.yml')
   })
 })
