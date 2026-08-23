@@ -14,8 +14,11 @@
     "demo:notify": "node --import tsx src/demo/demo.ts",
     "demo:telegram": "node --import tsx src/demo/telegram-demo.ts"
   },
-  "dependencies": {
-    "grammy": "^1.34.1"
+  "dependencies": {},
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "*",
+    "@deepseek-ai/dsh-credentials": "*",
+    "@deepseek-ai/schemastery": "*"
   },
   "devDependencies": {
     "tsx": "^4.19.2",

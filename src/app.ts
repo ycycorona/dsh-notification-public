@@ -16,7 +16,7 @@ import type {
 } from './core/types.ts'
 import { SystemProvider } from './providers/system-provider.ts'
 import { EmailProvider } from './providers/email-provider.ts'
-import { TelegramProvider, createGrammyBot } from './providers/telegram-provider.ts'
+import { TelegramProvider, createFetchBot } from './providers/telegram-provider.ts'
 
 export interface NotificationApp {
   readonly service: NotificationService
@@ -40,7 +40,7 @@ export async function createNotificationApp(config: NotificationConfig): Promise
 
   let telegram: TelegramProvider | undefined
   if (config.telegram !== undefined) {
-    const bot = createGrammyBot(config.telegram.botToken, config.telegram.apiBaseUrl)
+    const bot = createFetchBot(config.telegram.botToken, config.telegram.apiBaseUrl)
     telegram = new TelegramProvider({
       bot,
       allowedChatIds: config.telegram.allowedChatIds,

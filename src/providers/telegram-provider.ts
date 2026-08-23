@@ -1,5 +1,5 @@
 /**
- * Telegram provider — grammY long-polling bot (research §4.3).
+ * Telegram provider — long-polling bot (research §4.3).
  *
  * MVP responsibilities:
  * - long polling (outbound; no public host, no TLS) via grammY
@@ -9,70 +9,17 @@
  * - failure isolation: send errors become `ok:false`, never reject the caller
  *
  * The provider depends on a minimal `TelegramBotLike` seam so tests can inject
- * a fake without a network or a real Bot token. `createGrammyBot` wraps the
- * real grammY `Bot` behind that seam; `TelegramProvider` drives either one.
- * The seam deliberately uses its own payload types instead of grammY's so the
- * provider never leaks library types into the notification core.
+ * a fake without a network or a real Bot token. `createFetchBot` builds the
+ * zero-dependency fetch client behind that seam; `TelegramProvider` drives it.
+ * The seam deliberately uses its own payload types so the provider never leaks
+ * library types into the notification core.
  */
-import { Bot } from 'grammy'
 import type { NotificationProvider, NotificationResult, PreparedDelivery } from '../core/types.ts'
+import { createFetchBot } from './telegram-bot.ts'
+import type { SendOptions, TelegramBotLike } from './telegram-bot.ts'
 
-/** A single inline button row. */
-export interface InlineKey {
-  readonly text: string
-  readonly callbackData: string
-}
-
-/** The send-message parameters the seam understands. */
-export interface SendOptions {
-  readonly parseMode?: 'HTML'
-  readonly replyMarkup?: { readonly inlineKeyboard: readonly (readonly InlineKey[])[] }
-}
-
-/** The grammY surface this provider needs — injectable for tests. */
-export interface TelegramBotLike {
-  readonly start: (options?: { onStart?: (info: unknown) => void }) => Promise<void>
-  /** Register a handler for a grammY update filter ('message:text' | 'callback_query:data'). */
-  readonly on: (filter: string, listener: (ctx: unknown) => unknown | Promise<unknown>) => void
-  /** Send a text message; returns a stable message id. */
-  readonly apiSendMessage: (chatId: number, text: string, params?: SendOptions) => Promise<{ message_id: number }>
-  readonly stop: (reason?: string) => Promise<void>
-}
-
-/**
- * Wrap a real grammY Bot behind the seam. This does NOT start polling; call
- * `provider.start()` (which invokes `bot.start()`) to begin.
- */
-export function createGrammyBot(token: string, apiBaseUrl?: string): TelegramBotLike {
-  const bot = apiBaseUrl === undefined ? new Bot(token) : new Bot(token, { client: { apiRoot: apiBaseUrl } })
-  return {
-    async start(options) {
-      await bot.start(options)
-    },
-    on(filter, listener) {
-      // grammY's on() accepts a string filter; relay the raw context.
-      bot.on(filter as never, listener as never)
-    },
-    async apiSendMessage(chatId, text, params) {
-      const sent = await bot.api.sendMessage(chatId, text, {
-        ...(params?.parseMode !== undefined ? { parse_mode: params.parseMode } : {}),
-        ...(params?.replyMarkup !== undefined
-          ? {
-              reply_markup: {
-                inline_keyboard: params.replyMarkup.inlineKeyboard.map((row) =>
-                  row.map((btn) => ({ text: btn.text, callback_data: btn.callbackData })),
-                ),
-              },
-            }
-          : {}),
-      })
-      return { message_id: sent.message_id }
-    },
-    async stop() {
-      await bot.stop()
-    },
-  }
-}
+export type { InlineKey, SendOptions, TelegramBotLike } from './telegram-bot.ts'
+export { createFetchBot } from './telegram-bot.ts'
 
 export interface TelegramProviderOptions {
   readonly bot: TelegramBotLike
@@ -86,12 +33,12 @@ export interface TelegramProviderOptions {
   readonly onChatAdmitted?: (chatId: number) => void
 }
 
-/** Production convenience: build + start a real grammY bot provider. */
+/** Production convenience: build + start a real fetch bot provider. */
 export async function startTelegramProvider(
   token: string,
   options: Omit<TelegramProviderOptions, 'bot'>,
 ): Promise<TelegramProvider> {
-  const bot = createGrammyBot(token)
+  const bot = createFetchBot(token)
   const provider = new TelegramProvider({ bot, ...options })
   await provider.start()
   return provider

@@ -5,6 +5,16 @@
     "moduleResolution": "NodeNext",
     "lib": ["ES2022"],
     "types": ["node"],
+    "baseUrl": ".",
+    "paths": {
+      "@deepseek-ai/cordis": ["../vendor/cordis/lib/types/index.d.ts"],
+      "@deepseek-ai/schemastery": ["../vendor/schemastery/lib/types/index.d.ts"],
+      "@deepseek-ai/cosmokit": ["../vendor/cosmokit/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-credentials": ["../packages/credentials/credentials/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-brand": ["../packages/util/brand/lib/types/index.d.ts"],
+      "@deepseek-ai/dsh-invariants": ["../packages/runtime-diagnostics/invariants/lib/types/index.d.ts"],
+      "@standard-schema/spec": ["../node_modules/.pnpm/@standard-schema+spec@1.1.0/node_modules/@standard-schema/spec/dist/index.d.ts"]
+    },
     "strict": true,
     "noImplicitAny": true,
     "noUncheckedIndexedAccess": true,

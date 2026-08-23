@@ -1,12 +1,12 @@
 /**
  * End-to-end Telegram integration test against a LOCAL fake Bot API server.
  *
- * This exercises the REAL grammY Bot + long polling + sendMessage path without
+ * This exercises the REAL fetch Bot + long polling + sendMessage path without
  * a real Telegram token or network: the fake server implements getUpdates
  * (long polling) and sendMessage (returns a message_id). The test:
  *  1. starts a fake Bot API HTTP server on an ephemeral port
- *  2. creates a real grammY Bot pointed at it (apiRoot)
- *  3. wires it through createGrammyBot + TelegramProvider
+ *  2. creates a real fetch Bot pointed at it (apiRoot)
+ *  3. wires it through createFetchBot + TelegramProvider
  *  4. simulates a user sending /start (server pushes an update)
  *  5. asserts the provider's sendMessage actually hit the server with
  *     correct chat_id, HTML text, and inline keyboard
@@ -14,7 +14,7 @@
 import { afterAll, beforeAll, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import { createGrammyBot, TelegramProvider } from '../src/providers/telegram-provider.ts'
+import { createFetchBot, TelegramProvider } from '../src/providers/telegram-provider.ts'
 
 interface FakeUpdate {
   update_id: number
@@ -36,13 +36,13 @@ async function startFakeBotApi(): Promise<FakeServer> {
   const server = createServer((req, res) => {
     const url = req.url ?? ''
     if (req.method === 'POST' && url.endsWith('/getMe')) {
-      // grammY calls getMe during bot.start() to validate the token.
+    // The fetch bot calls getMe during start() to validate the token.
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true, result: { id: 123, is_bot: true, first_name: 'fake', username: 'fake_bot' } }))
       return
     }
     if (req.method === 'POST' && url.endsWith('/deleteWebhook')) {
-      // grammY clears any webhook before starting long polling.
+    // The fetch bot clears any webhook before starting long polling.
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true, result: true }))
       return
@@ -97,9 +97,9 @@ afterAll(async () => {
   await new Promise<void>((resolve) => fake.server.close(() => resolve()))
 })
 
-describe('Telegram e2e (fake Bot API + real grammY)', () => {
+describe('Telegram e2e (fake Bot API + real fetch bot)', () => {
   it('long-polls a /start update and admits the chat', async () => {
-    const bot = createGrammyBot('123:FAKE_TOKEN', fake.baseUrl)
+    const bot = createFetchBot('123:FAKE_TOKEN', fake.baseUrl)
     const provider = new TelegramProvider({ bot, allowedChatIds: [], autoAdmitOnStart: true })
     await startPolling(provider)
 
@@ -117,7 +117,7 @@ describe('Telegram e2e (fake Bot API + real grammY)', () => {
   })
 
   it('sends a real sendMessage with HTML and inline keyboard to the fake API', async () => {
-    const bot = createGrammyBot('123:FAKE_TOKEN', fake.baseUrl)
+    const bot = createFetchBot('123:FAKE_TOKEN', fake.baseUrl)
     const provider = new TelegramProvider({ bot, allowedChatIds: [777], defaultChatId: 777 })
     await startPolling(provider)
 
@@ -148,7 +148,7 @@ describe('Telegram e2e (fake Bot API + real grammY)', () => {
   })
 
   it('rejects a non-whitelisted chat at the API level (no send)', async () => {
-    const bot = createGrammyBot('123:FAKE_TOKEN', fake.baseUrl)
+    const bot = createFetchBot('123:FAKE_TOKEN', fake.baseUrl)
     const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
     const before = fake.sent.length
     const result = await provider.deliver({
@@ -178,9 +178,9 @@ async function waitFor(cond: () => boolean, timeoutMs: number): Promise<void> {
 }
 
 /**
- * Start long polling WITHOUT awaiting it to settle: grammY's bot.start() runs
- * the polling loop forever, so awaiting it would hang. We kick it off in the
- * background and wait a beat for getMe/deleteWebhook + the first getUpdates
+ * Start long polling WITHOUT awaiting it to settle: the fetch bot's start()
+ * runs the polling loop forever, so awaiting it would hang. We kick it off in
+ * the background and wait a beat for getMe/deleteWebhook + the first getUpdates
  * to complete before the test proceeds. provider.stop() later ends the loop.
  */
 const startErrors: unknown[] = []
