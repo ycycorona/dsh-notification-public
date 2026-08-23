@@ -103,7 +103,14 @@ export class LocalNotificationService extends NotificationService {
 
   /** Resolve the token and start telegram long polling (idempotent). */
   async startTelegram(): Promise<void> {
-    await this.telegram?.start()
+    try {
+      await this.telegram?.start()
+    } catch (error) {
+      // A transient Telegram outage must not take down the whole harness.
+      // The provider is still configured, so delivery keeps attempting (and
+      // reports `ok: false` until the API recovers); only long polling is lost.
+      this.ctx.logger.warn(`notification: telegram startup failed, continuing without long polling: ${String(error)}`)
+    }
   }
 
   async dispose(): Promise<void> {

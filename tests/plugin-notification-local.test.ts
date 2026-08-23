@@ -17,6 +17,7 @@ function fakeCtx() {
   const cleanups: Array<() => unknown> = []
   const ctx = {
     reflect: { provide: vi.fn() },
+    logger: { warn: vi.fn() },
     effect: vi.fn((fn: () => unknown) => {
       const result = fn()
       if (typeof result === 'function') cleanups.push(result as () => unknown)
@@ -64,6 +65,19 @@ describe('LocalNotificationService', () => {
     await service.startTelegram()
     expect(resolve).toHaveBeenCalledWith('DSH_NOTIFY_TELEGRAM_BOT_TOKEN')
     expect(bot.start).toHaveBeenCalled()
+  })
+
+  it('logs a warning and continues when telegram start fails', async () => {
+    const bot = fakeBot()
+    bot.start.mockRejectedValue(new Error('Telegram API getMe failed: Bad Gateway'))
+    const { ctx } = fakeCtx()
+    const service = new LocalNotificationService(ctx, fullConfig(), {
+      resolveCredential: async () => 'tok',
+      telegramBotFactory: () => bot,
+      systemDispatcher: { available: true, send: async () => {} },
+    })
+    await expect(service.startTelegram()).resolves.toBeUndefined()
+    expect(ctx.logger.warn).toHaveBeenCalled()
   })
 
   it('stops telegram when the effect cleanup runs', async () => {
