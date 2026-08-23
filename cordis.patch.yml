@@ -1,0 +1,9 @@
+# dsh-notification bundle patch: mounts the notification service and its
+# trigger Consumers over a dsh profile. Applied after dsh-base's insert; both
+# rows are new plugins, so this layer only inserts.
+- insert:
+    - id: notifications
+      name: 'dsh-notification/notification-local'
+
+    - id: notification-triggers
+      name: 'dsh-notification/notification-triggers'

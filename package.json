@@ -4,6 +4,24 @@
   "private": true,
   "type": "module",
   "description": "Notification plugin (System / Email / Telegram) for the DeepSeek Harness — standalone MVP. See notification-plugin-research.md for the design.",
+  "main": "lib/plugin/notifications.js",
+  "types": "lib/plugin/notifications.d.ts",
+  "exports": {
+    ".": {
+      "types": "./lib/plugin/notifications.d.ts",
+      "default": "./lib/plugin/notifications.js"
+    },
+    "./notification-local": {
+      "types": "./lib/plugin/notification-local.d.ts",
+      "default": "./lib/plugin/notification-local.js"
+    },
+    "./notification-triggers": {
+      "types": "./lib/plugin/notification-triggers.d.ts",
+      "default": "./lib/plugin/notification-triggers.js"
+    },
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./package.json": "./package.json"
+  },
   "engines": {
     "node": ">=22"
   },
@@ -14,6 +32,11 @@
     "demo:notify": "node --import tsx src/demo/demo.ts",
     "demo:telegram": "node --import tsx src/demo/telegram-demo.ts"
   },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
   "dependencies": {},
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",
@@ -21,6 +44,8 @@
     "@deepseek-ai/schemastery": "*"
   },
   "devDependencies": {
+    "@types/js-yaml": "^4.0.9",
+    "js-yaml": "^4.1.0",
     "tsx": "^4.19.2",
     "typescript": "^5.6.3",
     "vitest": "^2.1.8"
