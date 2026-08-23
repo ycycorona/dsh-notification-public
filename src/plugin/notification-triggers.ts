@@ -11,6 +11,8 @@ import {
   approvalRequest,
   jobDoneRequest,
   scheduleReminderRequest,
+  turnDoneRequest,
+  turnFailedRequest,
 } from '../triggers/trigger-adapters.ts'
 import type { NotificationRequest } from '../core/types.ts'
 
@@ -39,6 +41,16 @@ interface ScheduleChangePayload {
   readonly id: string
 }
 
+interface TurnStoppingPayload {
+  readonly agent: { readonly id: string }
+  readonly turn: number
+}
+
+interface AgentErrorPayload {
+  readonly agent: { readonly id: string }
+  readonly error: unknown
+}
+
 /** Structural view of the seams this plugin consumes. */
 interface TriggerContext {
   readonly notifications: { readonly notify: (request: NotificationRequest) => Promise<unknown> }
@@ -47,6 +59,8 @@ interface TriggerContext {
   }
   on(name: 'approval/request', listener: (request: ApprovalRequestPayload, next: () => unknown) => unknown): () => boolean
   on(name: 'schedule/change', listener: (change: ScheduleChangePayload) => unknown): () => boolean
+  on(name: 'agent/turn-stopping', listener: (payload: TurnStoppingPayload) => unknown): () => boolean
+  on(name: 'agent/error', listener: (payload: AgentErrorPayload) => unknown): () => boolean
 }
 
 export function apply(ctx: Context): void {
@@ -83,6 +97,23 @@ export function apply(ctx: Context): void {
       }))
     }
   })
+
+  // Every completed turn (the model owes no further response) fires one
+  // lightweight "reply finished" notification.
+  tctx.on('agent/turn-stopping', (payload) => {
+    notify(turnDoneRequest({
+      sessionId: payload.agent.id,
+      turn: payload.turn,
+    }))
+  })
+
+  tctx.on('agent/error', (payload) => {
+    notify(turnFailedRequest({
+      sessionId: payload.agent.id,
+      error: payload.error instanceof Error ? payload.error.message : String(payload.error),
+    }))
+  })
+
   // `userQuestions` is intentionally deferred: a Telegram answerer is a separate
   // line, and registering a non-functional provider would break the harness.
 }

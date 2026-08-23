@@ -114,6 +114,22 @@ export function userQuestionRequest(input: UserQuestionInput): NotificationReque
   }
 }
 
+export interface TurnDoneInput {
+  readonly sessionId: string
+  readonly turn: number
+}
+
+/** Builds a lightweight "reply finished" notification, one per completed turn. */
+export function turnDoneRequest(input: TurnDoneInput): NotificationRequest {
+  return {
+    priority: 'normal',
+    kind: 'turn-done',
+    title: '✅ 回复完成',
+    body: `会话: ${input.sessionId}\n第 ${input.turn} 轮`,
+    correlationId: `turn-${input.sessionId}-${input.turn}`,
+  }
+}
+
 export interface TurnFailedInput {
   readonly error: string
   readonly sessionId?: string
