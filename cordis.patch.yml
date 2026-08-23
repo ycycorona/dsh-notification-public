@@ -10,3 +10,9 @@
 
     - id: notification-session-trigger
       name: 'dsh-notification/notification-session-trigger'
+      config:
+        approvalPendingEnabled: true
+        questionPendingEnabled: true
+        taskSucceededEnabled: true
+        taskFailedEnabled: true
+        subagentTaskEndedEnabled: true
