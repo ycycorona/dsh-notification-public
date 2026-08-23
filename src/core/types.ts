@@ -23,6 +23,7 @@ export type NotificationKind =
   | 'user-question'
   | 'turn-done'
   | 'turn-failed'
+  | 'subagent-finished'
   | 'system-error'
   | 'custom'
 
