@@ -55,7 +55,7 @@ function sleep(ms: number): Promise<void> {
  * not await the (never-ending) polling loop.
  */
 export function createFetchBot(token: string, apiBaseUrl?: string): TelegramBotLike {
-  const base = apiBaseUrl ?? 'https://api.telegram.org'
+  const base = apiBaseUrl !== undefined && apiBaseUrl !== '' ? apiBaseUrl : 'https://api.telegram.org'
   const listeners = new Map<string, Set<(ctx: unknown) => unknown | Promise<unknown>>>()
   let offset = 0
   let running = false
@@ -66,6 +66,9 @@ export function createFetchBot(token: string, apiBaseUrl?: string): TelegramBotL
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify(body),
+    }).catch(() => {
+      // Never surface the request URL: it embeds the bot token.
+      throw new Error(`Telegram API ${method} request failed`)
     })
     const payload = (await response.json()) as TelegramApiPayload<T>
     if (!payload.ok) {

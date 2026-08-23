@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { NotificationService } from '../src/core/notification-service.ts'
 import { SystemProvider, type SystemDispatcher } from '../src/providers/system-provider.ts'
 import { TelegramProvider, type TelegramBotLike } from '../src/providers/telegram-provider.ts'
+import { createFetchBot } from '../src/providers/telegram-bot.ts'
 import { EmailProvider } from '../src/providers/email-provider.ts'
 import type { PreparedDelivery } from '../src/core/types.ts'
 
@@ -61,6 +62,24 @@ describe('SystemProvider', () => {
 })
 
 describe('TelegramProvider', () => {
+  it('defaults an empty apiBaseUrl to the public Telegram API', async () => {
+    const fetchSpy = vi.fn(async (url: string) => ({
+      json: async () => ({ ok: true, result: String(url).endsWith('/getUpdates') ? [] : true }),
+    }))
+    vi.stubGlobal('fetch', fetchSpy)
+    const bot = createFetchBot('123:FAKE', '')
+    try {
+      await bot.start()
+      expect(fetchSpy).toHaveBeenCalledWith(
+        'https://api.telegram.org/bot123:FAKE/getMe',
+        expect.anything(),
+      )
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('delivers to an allowed chat with HTML formatting', async () => {
     const bot = fakeBot()
     const provider = new TelegramProvider({
