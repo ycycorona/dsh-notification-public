@@ -16,14 +16,22 @@ import { SmtpClient, SmtpError } from './smtp-client.ts'
 
 export interface EmailProviderOptions {
   readonly config: EmailConfig
+  /**
+   * Resolve a credential reference per send. When provided, `config.user` and
+   * `config.password` are treated as reference names (not literal values) and
+   * resolved immediately before connecting.
+   */
+  readonly resolveCredential?: (ref: string) => Promise<string | undefined>
 }
 
 export class EmailProvider implements NotificationProvider {
   readonly channel = 'email' as const
   private readonly config: EmailConfig
+  private readonly resolveCredential?: (ref: string) => Promise<string | undefined>
 
   constructor(options: EmailProviderOptions) {
     this.config = options.config
+    this.resolveCredential = options.resolveCredential
   }
 
   get available(): boolean {
@@ -38,12 +46,18 @@ export class EmailProvider implements NotificationProvider {
     const subject = `${delivery.title}${delivery.correlationId !== undefined ? ` [${delivery.correlationId}]` : ''}`
     const text = `${delivery.body}\n\n— dsh-notification`
     try {
+      let user = this.config.user
+      let password = this.config.password
+      if (this.resolveCredential !== undefined) {
+        if (user !== undefined) user = await this.resolveCredential(user)
+        if (password !== undefined) password = await this.resolveCredential(password)
+      }
       const client = await SmtpClient.connect({
         host: this.config.host,
         port: this.config.port,
         secure: this.config.secure,
-        user: this.config.user,
-        password: this.config.password,
+        user,
+        password,
         startTls: !this.config.secure,
       })
       await client.sendMail({ from: this.config.from, to, subject, text })

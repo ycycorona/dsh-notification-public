@@ -22,7 +22,10 @@ export type { InlineKey, SendOptions, TelegramBotLike } from './telegram-bot.ts'
 export { createFetchBot } from './telegram-bot.ts'
 
 export interface TelegramProviderOptions {
-  readonly bot: TelegramBotLike
+  /** A ready bot. Mutually exclusive with {@link botFactory}; takes precedence. */
+  readonly bot?: TelegramBotLike
+  /** Lazily build a bot (e.g. after resolving a credential). */
+  readonly botFactory?: () => Promise<TelegramBotLike>
   /** Whitelist of admitted chat ids (the security fence). */
   readonly allowedChatIds: readonly number[]
   /** Chat to use when a request carries no explicit target. */
@@ -46,7 +49,8 @@ export async function startTelegramProvider(
 
 export class TelegramProvider implements NotificationProvider {
   readonly channel = 'telegram' as const
-  private readonly bot: TelegramBotLike
+  private readonly botFactory?: () => Promise<TelegramBotLike>
+  private bot?: TelegramBotLike
   private readonly allowed: Set<number>
   private readonly defaultChatId?: number
   private readonly autoAdmitOnStart: boolean
@@ -57,6 +61,7 @@ export class TelegramProvider implements NotificationProvider {
 
   constructor(options: TelegramProviderOptions) {
     this.bot = options.bot
+    this.botFactory = options.botFactory
     this.allowed = new Set(options.allowedChatIds)
     this.defaultChatId = options.defaultChatId
     this.autoAdmitOnStart = options.autoAdmitOnStart ?? false
@@ -74,20 +79,29 @@ export class TelegramProvider implements NotificationProvider {
   /** Start long polling and register handlers. Idempotent. */
   async start(): Promise<void> {
     if (this.started) return
+    const bot = this.bot ?? await this.botFactory?.()
+    if (bot === undefined) {
+      throw new Error('telegram bot is not configured (provide bot or botFactory)')
+    }
+    this.bot = bot
     this.started = true
-    this.bot.on('message:text', async (raw) => {
+    bot.on('message:text', async (raw) => {
       await this.handleMessage(raw)
     })
-    this.bot.on('callback_query:data', async (raw) => {
+    bot.on('callback_query:data', async (raw) => {
       await this.handleCallback(raw)
     })
-    await this.bot.start()
+    await bot.start()
   }
 
   async stop(): Promise<void> {
     if (!this.started) return
     this.started = false
-    await this.bot.stop()
+    await this.bot?.stop()
+  }
+
+  async dispose(): Promise<void> {
+    await this.stop()
   }
 
   async deliver(delivery: PreparedDelivery): Promise<NotificationResult> {
@@ -113,7 +127,7 @@ export class TelegramProvider implements NotificationProvider {
           : { parseMode: 'HTML' }
       // Space sends so we never exceed the ~1 msg/s per-chat floor.
       await this.spaceSend(chatId)
-      const sent = await this.bot.apiSendMessage(chatId, text, params)
+      const sent = await this.requireBot().apiSendMessage(chatId, text, params)
       return { channel: 'telegram', ok: true, messageId: String(sent.message_id) }
     } catch (error) {
       return {
@@ -122,6 +136,13 @@ export class TelegramProvider implements NotificationProvider {
         error: error instanceof Error ? error.message : String(error),
       }
     }
+  }
+
+  private requireBot(): TelegramBotLike {
+    if (this.bot === undefined) {
+      throw new Error('telegram bot is not started')
+    }
+    return this.bot
   }
 
   private resolveChatId(target: string | undefined): number | undefined {
