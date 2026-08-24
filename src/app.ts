@@ -40,7 +40,12 @@ export async function createNotificationApp(config: NotificationConfig): Promise
 
   let telegram: TelegramProvider | undefined
   if (config.telegram !== undefined) {
-    const bot = createFetchBot(config.telegram.botToken, config.telegram.apiBaseUrl)
+    const bot = createFetchBot(config.telegram.botToken, config.telegram.apiBaseUrl, {
+      requestTimeoutMs: config.telegram.requestTimeoutMs,
+      longPollTimeoutSeconds: config.telegram.longPollTimeoutSeconds,
+      retryBaseMs: config.telegram.retryBaseMs,
+      retryMaxMs: config.telegram.retryMaxMs,
+    })
     telegram = new TelegramProvider({
       bot,
       allowedChatIds: config.telegram.allowedChatIds,

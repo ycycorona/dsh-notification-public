@@ -24,6 +24,10 @@ export interface NotificationSettings {
   readonly telegramAllowedChatIds: readonly number[]
   readonly telegramDefaultChatId: number
   readonly telegramApiBaseUrl: string
+  readonly telegramRequestTimeoutMs: number
+  readonly telegramLongPollTimeoutSeconds: number
+  readonly telegramRetryBaseMs: number
+  readonly telegramRetryMaxMs: number
   readonly emailHost: string
   readonly emailPort: number
   readonly emailSecure: boolean
@@ -44,6 +48,10 @@ export const NotificationSettingsSchema = z.object({
   telegramAllowedChatIds: z.array(z.number()).default([]),
   telegramDefaultChatId: z.number().default(0),
   telegramApiBaseUrl: z.string().default(''),
+  telegramRequestTimeoutMs: z.number().step(1).min(1).max(2_147_483_647).default(10_000),
+  telegramLongPollTimeoutSeconds: z.number().step(1).min(1).max(2_147_473).default(30),
+  telegramRetryBaseMs: z.number().step(1).min(1).max(2_147_483_647).default(1_000),
+  telegramRetryMaxMs: z.number().step(1).min(1).max(2_147_483_647).default(30_000),
   emailHost: z.string().default(''),
   emailPort: z.number().default(587),
   emailSecure: z.boolean().default(false),

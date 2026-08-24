@@ -17,6 +17,14 @@ export interface TelegramConfig {
   readonly defaultChatId?: number
   /** Override Bot API base URL (self-hosted telegram-bot-api). */
   readonly apiBaseUrl?: string
+  /** Client-side timeout for short Bot API requests. */
+  readonly requestTimeoutMs: number
+  /** Telegram server-side `getUpdates` timeout. */
+  readonly longPollTimeoutSeconds: number
+  /** Reconnect backoff base. */
+  readonly retryBaseMs: number
+  /** Reconnect backoff cap. */
+  readonly retryMaxMs: number
 }
 
 export interface EmailConfig {
@@ -121,6 +129,22 @@ export function loadConfig(
           return n
         })(),
         apiBaseUrl: get('DSH_NOTIFY_TELEGRAM_API_BASE_URL'),
+        requestTimeoutMs: parsePositiveInteger(
+          get('DSH_NOTIFY_TELEGRAM_REQUEST_TIMEOUT_MS') ?? '10000',
+          'DSH_NOTIFY_TELEGRAM_REQUEST_TIMEOUT_MS',
+        ),
+        longPollTimeoutSeconds: parsePositiveInteger(
+          get('DSH_NOTIFY_TELEGRAM_LONG_POLL_TIMEOUT_SECONDS') ?? '30',
+          'DSH_NOTIFY_TELEGRAM_LONG_POLL_TIMEOUT_SECONDS',
+        ),
+        retryBaseMs: parsePositiveInteger(
+          get('DSH_NOTIFY_TELEGRAM_RETRY_BASE_MS') ?? '1000',
+          'DSH_NOTIFY_TELEGRAM_RETRY_BASE_MS',
+        ),
+        retryMaxMs: parsePositiveInteger(
+          get('DSH_NOTIFY_TELEGRAM_RETRY_MAX_MS') ?? '30000',
+          'DSH_NOTIFY_TELEGRAM_RETRY_MAX_MS',
+        ),
       }
 
   const smtpHost = get('DSH_NOTIFY_EMAIL_HOST')
@@ -145,6 +169,14 @@ export function loadConfig(
     system,
     routingOverride: get('DSH_NOTIFY_ROUTING'),
   }
+}
+
+function parsePositiveInteger(value: string, key: string): number {
+  const parsed = Number(value)
+  if (!Number.isSafeInteger(parsed) || parsed < 1) {
+    throw new Error(`invalid positive integer for ${key}: "${value}"`)
+  }
+  return parsed
 }
 
 /** Parse a "urgent=telegram,system;normal=telegram;low=email" override string. */

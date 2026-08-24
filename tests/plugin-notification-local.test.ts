@@ -56,14 +56,21 @@ describe('LocalNotificationService', () => {
   it('resolves the telegram token and starts long polling', async () => {
     const resolve = vi.fn(async () => 'resolved-token')
     const bot = fakeBot()
+    const factory = vi.fn(() => bot)
     const { ctx } = fakeCtx()
     const service = new LocalNotificationService(ctx, fullConfig(), {
       resolveCredential: resolve,
-      telegramBotFactory: () => bot,
+      telegramBotFactory: factory,
       systemDispatcher: { available: true, send: async () => {} },
     })
     await service.startTelegram()
     expect(resolve).toHaveBeenCalledWith('DSH_NOTIFY_TELEGRAM_BOT_TOKEN')
+    expect(factory).toHaveBeenCalledWith('resolved-token', '', {
+      requestTimeoutMs: 10_000,
+      longPollTimeoutSeconds: 30,
+      retryBaseMs: 1_000,
+      retryMaxMs: 30_000,
+    })
     expect(bot.start).toHaveBeenCalled()
   })
 

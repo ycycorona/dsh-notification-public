@@ -22,7 +22,18 @@ describe('notification settings schema', () => {
     expect(out.systemEnabled).toBe(false)
     expect(out.telegramBotTokenRef).toBe('')
     expect(out.telegramAllowedChatIds).toEqual([])
+    expect(out.telegramRequestTimeoutMs).toBe(10_000)
+    expect(out.telegramLongPollTimeoutSeconds).toBe(30)
+    expect(out.telegramRetryBaseMs).toBe(1_000)
+    expect(out.telegramRetryMaxMs).toBe(30_000)
     expect(out.emailPort).toBe(587)
+  })
+
+  it('rejects non-positive telegram transport settings', () => {
+    expect(() => NotificationSettingsSchema({ telegramRequestTimeoutMs: 0 })).toThrow()
+    expect(() => NotificationSettingsSchema({ telegramLongPollTimeoutSeconds: 0 })).toThrow()
+    expect(() => NotificationSettingsSchema({ telegramRetryBaseMs: 0 })).toThrow()
+    expect(() => NotificationSettingsSchema({ telegramRetryMaxMs: 0 })).toThrow()
   })
 
   it('marks credential references with role("credential-ref")', () => {

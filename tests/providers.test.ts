@@ -6,6 +6,14 @@ import { createFetchBot } from '../src/providers/telegram-bot.ts'
 import { EmailProvider } from '../src/providers/email-provider.ts'
 import type { PreparedDelivery } from '../src/core/types.ts'
 
+function telegramResponse(payload: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => payload,
+  } as Response
+}
+
 function fakeBot(): TelegramBotLike & { sent: Array<{ chatId: number; text: string }> } {
   const sent: Array<{ chatId: number; text: string }> = []
   let nextId = 100
@@ -78,6 +86,99 @@ describe('TelegramProvider', () => {
       await bot.stop()
       vi.unstubAllGlobals()
     }
+  })
+
+  it('classifies a permanent Telegram API error', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => telegramResponse({
+      ok: false,
+      error_code: 401,
+      description: 'Unauthorized',
+    }, 401)))
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid')
+    try {
+      await expect(bot.start()).rejects.toMatchObject({
+        name: 'TelegramRequestError',
+        method: 'getMe',
+        kind: 'api',
+        retryable: false,
+        httpStatus: 401,
+        errorCode: 401,
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('captures Telegram retry_after without exposing the token', async () => {
+    const token = '123:SECRET_TOKEN'
+    vi.stubGlobal('fetch', vi.fn(async () => telegramResponse({
+      ok: false,
+      error_code: 429,
+      description: `retry bot ${token}`,
+      parameters: { retry_after: 3 },
+    }, 429)))
+    const bot = createFetchBot(token, 'https://example.invalid')
+    try {
+      const error = await bot.start().catch((caught: unknown) => caught)
+      expect(error).toMatchObject({
+        name: 'TelegramRequestError',
+        kind: 'api',
+        retryable: true,
+        retryAfterMs: 3000,
+      })
+      expect(String(error)).not.toContain(token)
+      expect(String(error)).not.toContain('/bot123:')
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('classifies a non-JSON 502 response as retryable', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 502,
+      json: async () => {
+        throw new SyntaxError('Unexpected token')
+      },
+    })))
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid')
+    try {
+      await expect(bot.start()).rejects.toMatchObject({
+        name: 'TelegramRequestError',
+        kind: 'invalid-response',
+        retryable: true,
+        httpStatus: 502,
+      })
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('aborts a request at the configured client timeout', async () => {
+    const fetchSpy = vi.fn(async (_url: string, init?: RequestInit) =>
+      await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      }))
+    vi.stubGlobal('fetch', fetchSpy)
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid', { requestTimeoutMs: 5 })
+    try {
+      await expect(bot.start()).rejects.toMatchObject({
+        name: 'TelegramRequestError',
+        method: 'getMe',
+        kind: 'timeout',
+        retryable: true,
+      })
+      expect(fetchSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('rejects an invalid transport retry range', () => {
+    expect(() => createFetchBot('123:FAKE', '', {
+      retryBaseMs: 2000,
+      retryMaxMs: 1000,
+    })).toThrow(/retryBaseMs/)
   })
 
   it('delivers to an allowed chat with HTML formatting', async () => {

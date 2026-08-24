@@ -15,6 +15,7 @@ import { EmailProvider } from '../providers/email-provider.ts'
 import { TelegramProvider } from '../providers/telegram-provider.ts'
 import { createFetchBot } from '../providers/telegram-bot.ts'
 import type { TelegramBotLike } from '../providers/telegram-bot.ts'
+import type { TelegramBotTransportOptions } from '../providers/telegram-bot.ts'
 import type { EmailConfig } from '../core/config.ts'
 import type {
   NotificationChannel,
@@ -28,7 +29,11 @@ export const inject = ['credentials']
 export const Config = NotificationSettingsSchema
 
 export type CredentialResolver = (ref: CredentialRef) => Promise<string | undefined>
-export type TelegramBotFactory = (token: string, apiBaseUrl?: string) => TelegramBotLike
+export type TelegramBotFactory = (
+  token: string,
+  apiBaseUrl: string | undefined,
+  options: TelegramBotTransportOptions,
+) => TelegramBotLike
 
 /** Test seam for injecting fake credentials, bots, and dispatchers. */
 export interface LocalDeps {
@@ -75,7 +80,12 @@ export class LocalNotificationService extends NotificationService {
     if (config.telegramBotTokenRef !== '') {
       const tokenRef = credentialRef(config.telegramBotTokenRef)
       const botPromise = this.resolveCredential(tokenRef).then((token) =>
-        (deps.telegramBotFactory ?? createFetchBot)(token ?? '', config.telegramApiBaseUrl),
+        (deps.telegramBotFactory ?? createFetchBot)(token ?? '', config.telegramApiBaseUrl, {
+          requestTimeoutMs: config.telegramRequestTimeoutMs,
+          longPollTimeoutSeconds: config.telegramLongPollTimeoutSeconds,
+          retryBaseMs: config.telegramRetryBaseMs,
+          retryMaxMs: config.telegramRetryMaxMs,
+        }),
       )
       const provider = new TelegramProvider({
         botFactory: () => botPromise,
