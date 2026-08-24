@@ -11,7 +11,7 @@
  *  5. asserts the provider's sendMessage actually hit the server with
  *     correct chat_id, HTML text, and inline keyboard
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createFetchBot, TelegramProvider } from '../src/providers/telegram-provider.ts'
@@ -26,17 +26,26 @@ interface FakeServer {
   baseUrl: string
   sent: Array<Record<string, unknown>>
   pushUpdate: (u: FakeUpdate) => void
+  failNextGetMe: (count?: number) => void
 }
 
 async function startFakeBotApi(): Promise<FakeServer> {
   const sent: Array<Record<string, unknown>> = []
   let pendingUpdates: FakeUpdate[] = []
   let updateId = 0
+  let getMeFailures = 0
 
   const server = createServer((req, res) => {
     const url = req.url ?? ''
     if (req.method === 'POST' && url.endsWith('/getMe')) {
-    // The fetch bot calls getMe during start() to validate the token.
+      // The fetch bot calls getMe during start() to validate the token.
+      if (getMeFailures > 0) {
+        getMeFailures -= 1
+        res.statusCode = 502
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }))
+        return
+      }
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true, result: { id: 123, is_bot: true, first_name: 'fake', username: 'fake_bot' } }))
       return
@@ -83,16 +92,20 @@ async function startFakeBotApi(): Promise<FakeServer> {
     pushUpdate(u) {
       pendingUpdates.push(u)
     },
+    failNextGetMe(count = 1) {
+      getMeFailures = count
+    },
   }
 }
 
 let fake: FakeServer
 
-beforeAll(async () => {
+beforeEach(async () => {
+  startErrors.length = 0
   fake = await startFakeBotApi()
 })
 
-afterAll(async () => {
+afterEach(async () => {
   expect(startErrors).toEqual([])
   await new Promise<void>((resolve) => fake.server.close(() => resolve()))
 })
@@ -113,6 +126,28 @@ describe('Telegram e2e (fake Bot API + real fetch bot)', () => {
     await waitFor(() => provider.isAdmitted(424242), 3000)
 
     expect(provider.isAdmitted(424242)).toBe(true)
+    await provider.stop()
+  })
+
+  it('recovers long polling after an initial getMe 502', async () => {
+    fake.failNextGetMe()
+    const bot = createFetchBot(
+      '123:FAKE_TOKEN',
+      fake.baseUrl,
+      { retryBaseMs: 5, retryMaxMs: 5 },
+      { random: () => 1 },
+    )
+    const provider = new TelegramProvider({ bot, allowedChatIds: [], autoAdmitOnStart: true })
+    void provider.start().catch(() => {})
+
+    const uid = nextUpdateId()
+    fake.pushUpdate({
+      update_id: uid,
+      message: { chat: { id: 515151 }, text: '/start' },
+    })
+    await waitFor(() => provider.isAdmitted(515151), 3000)
+
+    expect(provider.isAdmitted(515151)).toBe(true)
     await provider.stop()
   })
 

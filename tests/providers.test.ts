@@ -14,6 +14,14 @@ function telegramResponse(payload: unknown, status = 200): Response {
   } as Response
 }
 
+async function waitForCondition(condition: () => boolean, timeoutMs = 1000): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!condition()) {
+    if (Date.now() >= deadline) throw new Error('condition was not met before timeout')
+    await new Promise((resolve) => setTimeout(resolve, 1))
+  }
+}
+
 function fakeBot(): TelegramBotLike & { sent: Array<{ chatId: number; text: string }> } {
   const sent: Array<{ chatId: number; text: string }> = []
   let nextId = 100
@@ -105,6 +113,7 @@ describe('TelegramProvider', () => {
         errorCode: 401,
       })
     } finally {
+      await bot.stop()
       vi.unstubAllGlobals()
     }
   })
@@ -129,6 +138,7 @@ describe('TelegramProvider', () => {
       expect(String(error)).not.toContain(token)
       expect(String(error)).not.toContain('/bot123:')
     } finally {
+      await bot.stop()
       vi.unstubAllGlobals()
     }
   })
@@ -150,6 +160,7 @@ describe('TelegramProvider', () => {
         httpStatus: 502,
       })
     } finally {
+      await bot.stop()
       vi.unstubAllGlobals()
     }
   })
@@ -170,6 +181,7 @@ describe('TelegramProvider', () => {
       })
       expect(fetchSpy).toHaveBeenCalledTimes(1)
     } finally {
+      await bot.stop()
       vi.unstubAllGlobals()
     }
   })
@@ -179,6 +191,173 @@ describe('TelegramProvider', () => {
       retryBaseMs: 2000,
       retryMaxMs: 1000,
     })).toThrow(/retryBaseMs/)
+  })
+
+  it('recovers bootstrap after a retryable 502 without another start call', async () => {
+    let getMeCalls = 0
+    let getUpdatesCalls = 0
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = url.split('/').at(-1)
+      if (method === 'getMe') {
+        getMeCalls += 1
+        if (getMeCalls === 1) {
+          return telegramResponse({ ok: false, error_code: 502, description: 'Bad Gateway' }, 502)
+        }
+      }
+      if (method === 'getUpdates') {
+        getUpdatesCalls += 1
+        if (getUpdatesCalls === 1) {
+          return telegramResponse({ ok: true, result: [] })
+        }
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+        })
+      }
+      return telegramResponse({ ok: true, result: true })
+    }))
+    const bot = createFetchBot(
+      '123:FAKE',
+      'https://example.invalid',
+      { retryBaseMs: 1, retryMaxMs: 1 },
+      { random: () => 1 },
+    )
+    try {
+      await expect(bot.start()).rejects.toMatchObject({ retryable: true, httpStatus: 502 })
+      await waitForCondition(() => getUpdatesCalls > 0)
+      expect(getMeCalls).toBe(2)
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('uses capped backoff instead of a fixed hot retry loop', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1
+      return telegramResponse({ ok: false, error_code: 502, description: 'Bad Gateway' }, 502)
+    }))
+    const bot = createFetchBot(
+      '123:FAKE',
+      'https://example.invalid',
+      { retryBaseMs: 1000, retryMaxMs: 1000 },
+      { random: () => 1 },
+    )
+    try {
+      await expect(bot.start()).rejects.toMatchObject({ retryable: true })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(calls).toBe(1)
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('never retries a 429 before retry_after', async () => {
+    const delays: number[] = []
+    vi.stubGlobal('fetch', vi.fn(async () => telegramResponse({
+      ok: false,
+      error_code: 429,
+      description: 'Too Many Requests',
+      parameters: { retry_after: 2 },
+    }, 429)))
+    const bot = createFetchBot(
+      '123:FAKE',
+      'https://example.invalid',
+      { retryBaseMs: 1, retryMaxMs: 1 },
+      {
+        random: () => 1,
+        sleep: async (ms, signal) => {
+          delays.push(ms)
+          await new Promise<void>((_resolve, reject) => {
+            signal.addEventListener('abort', () => reject(signal.reason), { once: true })
+          })
+        },
+      },
+    )
+    try {
+      await expect(bot.start()).rejects.toMatchObject({ retryAfterMs: 2000 })
+      await waitForCondition(() => delays.length > 0)
+      expect(delays).toEqual([2000])
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('does not retry a permanent bootstrap error', async () => {
+    let calls = 0
+    vi.stubGlobal('fetch', vi.fn(async () => {
+      calls += 1
+      return telegramResponse({ ok: false, error_code: 401, description: 'Unauthorized' }, 401)
+    }))
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid')
+    try {
+      await expect(bot.start()).rejects.toMatchObject({ retryable: false })
+      await new Promise((resolve) => setTimeout(resolve, 20))
+      expect(calls).toBe(1)
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('aborts a hung request and reaches quiescence on stop', async () => {
+    let requestStarted = false
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+      requestStarted = true
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }))
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid')
+    const starting = bot.start().catch(() => {})
+    try {
+      await waitForCondition(() => requestStarted)
+      const result = await Promise.race([
+        bot.stop().then(() => 'stopped'),
+        new Promise<string>((resolve) => setTimeout(() => resolve('timed-out'), 100)),
+      ])
+      expect(result).toBe('stopped')
+      await starting
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('contains a listener failure and continues later listeners', async () => {
+    let updatesCalls = 0
+    let laterListenerCalls = 0
+    const observedErrors: unknown[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = url.split('/').at(-1)
+      if (method !== 'getUpdates') return telegramResponse({ ok: true, result: true })
+      updatesCalls += 1
+      if (updatesCalls === 1) {
+        return telegramResponse({
+          ok: true,
+          result: [{ update_id: 1, message: { chat: { id: 7 }, text: '/start' } }],
+        })
+      }
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }))
+    const bot = createFetchBot('123:FAKE', 'https://example.invalid')
+    bot.on('message:text', async () => {
+      throw new Error('listener failed')
+    })
+    bot.on('message:text', async () => {
+      laterListenerCalls += 1
+    })
+    try {
+      await bot.start({ onError: (error) => observedErrors.push(error) })
+      await waitForCondition(() => laterListenerCalls === 1)
+      expect(observedErrors.map(String)).toContain('Error: listener failed')
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
   })
 
   it('delivers to an allowed chat with HTML formatting', async () => {

@@ -66,9 +66,21 @@ export class TelegramRequestError extends Error {
   }
 }
 
+/** Lifecycle callbacks emitted by a fetch bot start attempt. */
+export interface TelegramBotStartOptions {
+  readonly onStart?: (info: unknown) => void
+  readonly onError?: (error: unknown) => void
+}
+
+/** Injectable clock-free primitives used by deterministic supervisor tests. */
+export interface TelegramBotRuntimeDeps {
+  readonly random?: () => number
+  readonly sleep?: (ms: number, signal: AbortSignal) => Promise<void>
+}
+
 /** The Telegram surface the provider needs — injectable for tests. */
 export interface TelegramBotLike {
-  readonly start: (options?: { onStart?: (info: unknown) => void }) => Promise<void>
+  readonly start: (options?: TelegramBotStartOptions) => Promise<void>
   readonly on: (filter: string, listener: (ctx: unknown) => unknown | Promise<unknown>) => void
   readonly apiSendMessage: (chatId: number, text: string, params?: SendOptions) => Promise<{ message_id: number }>
   readonly stop: (reason?: string) => Promise<void>
@@ -93,26 +105,27 @@ interface TelegramApiPayload<T = unknown> {
   readonly parameters?: { readonly retry_after?: number }
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms))
-}
-
 /**
- * Build a real fetch-based Bot behind the seam. `start()` validates the token
- * and clears any webhook, then begins long polling in the background; it does
- * not await the (never-ending) polling loop.
+ * Build a real fetch-based Bot behind the seam. `start()` waits for the first
+ * bootstrap attempt while a single background supervisor owns later retries;
+ * `stop()` aborts and awaits every fetch or backoff owned by that supervisor.
  */
 export function createFetchBot(
   token: string,
   apiBaseUrl?: string,
   options: Partial<TelegramBotTransportOptions> = {},
+  deps: TelegramBotRuntimeDeps = {},
 ): TelegramBotLike {
   const base = apiBaseUrl !== undefined && apiBaseUrl !== '' ? apiBaseUrl : 'https://api.telegram.org'
   const transport = resolveTransportOptions(options)
+  const random = deps.random ?? Math.random
+  const wait = deps.sleep ?? sleepWithSignal
   const listeners = new Map<string, Set<(ctx: unknown) => unknown | Promise<unknown>>>()
   let offset = 0
-  let running = false
-  let polling: Promise<void> | undefined
+  let supervisor: Promise<void> | undefined
+  let lifecycle: AbortController | undefined
+  let initialAttempt: Promise<void> | undefined
+  let reportListenerError: ((error: unknown) => void) | undefined
 
   async function call<T>(
     method: string,
@@ -188,7 +201,12 @@ export function createFetchBot(
     return payload.result as T
   }
 
-  async function send(chatId: number, text: string, params?: SendOptions): Promise<{ message_id: number }> {
+  async function send(
+    chatId: number,
+    text: string,
+    params?: SendOptions,
+    signal?: AbortSignal,
+  ): Promise<{ message_id: number }> {
     const body: Record<string, unknown> = { chat_id: chatId, text }
     if (params?.parseMode !== undefined) body.parse_mode = params.parseMode
     if (params?.replyMarkup !== undefined) {
@@ -198,61 +216,117 @@ export function createFetchBot(
         ),
       }
     }
-    return call<{ message_id: number }>('sendMessage', body)
+    return call<{ message_id: number }>('sendMessage', body, signal)
   }
 
   async function dispatch(filter: string, ctx: unknown): Promise<void> {
     const set = listeners.get(filter)
     if (set === undefined) return
     for (const listener of set) {
-      await listener(ctx)
+      try {
+        await listener(ctx)
+      } catch (error) {
+        reportListenerError?.(error)
+      }
     }
   }
 
-  async function poll(): Promise<void> {
-    while (running) {
-      try {
-        const updates = await call<TelegramUpdate[]>('getUpdates', {
-          offset,
-          timeout: transport.longPollTimeoutSeconds,
+  async function receiveUpdates(signal: AbortSignal): Promise<void> {
+    const updates = await call<TelegramUpdate[]>('getUpdates', {
+      offset,
+      timeout: transport.longPollTimeoutSeconds,
+    }, signal)
+    for (const update of updates) {
+      offset = update.update_id + 1
+      if (update.message?.text !== undefined) {
+        const chatId = update.message.chat.id
+        await dispatch('message:text', {
+          message: update.message,
+          reply: (text: string) => send(chatId, text, undefined, signal),
         })
-        for (const update of updates) {
-          offset = update.update_id + 1
-          if (update.message?.text !== undefined) {
-            const chatId = update.message.chat.id
-            await dispatch('message:text', {
-              message: update.message,
-              reply: (text: string) => send(chatId, text),
-            })
-          }
-          if (update.callback_query !== undefined) {
-            const query = update.callback_query
-            await dispatch('callback_query:data', {
-              callbackQuery: query,
-              answerCallbackQuery: (text?: string) =>
-                call<boolean>('answerCallbackQuery', {
-                  callback_query_id: query.id,
-                  ...(text === undefined ? {} : { text }),
-                }),
-            })
-          }
+      }
+      if (update.callback_query !== undefined) {
+        const query = update.callback_query
+        await dispatch('callback_query:data', {
+          callbackQuery: query,
+          answerCallbackQuery: (text?: string) =>
+            call<boolean>('answerCallbackQuery', {
+              callback_query_id: query.id,
+              ...(text === undefined ? {} : { text }),
+            }, signal),
+        })
+      }
+    }
+  }
+
+  async function supervise(
+    signal: AbortSignal,
+    startOptions: TelegramBotStartOptions | undefined,
+    settleInitial: (error?: unknown) => void,
+  ): Promise<void> {
+    let bootstrapped = false
+    let attempt = 0
+    reportListenerError = (error) => invokeErrorCallback(startOptions?.onError, error)
+    while (!signal.aborted) {
+      try {
+        if (!bootstrapped) {
+          await call('getMe', {}, signal)
+          await call('deleteWebhook', { drop_pending_updates: false }, signal)
+          bootstrapped = true
+          attempt = 0
+          settleInitial()
+          invokeStartCallback(startOptions?.onStart)
         }
-      } catch {
-        // Long-poll timeout or a transient network error: keep polling unless stopped.
-        if (!running) break
-        await sleep(50)
+        await receiveUpdates(signal)
+        attempt = 0
+      } catch (error) {
+        settleInitial(error)
+        if (signal.aborted) return
+        invokeErrorCallback(startOptions?.onError, error)
+        if (!(error instanceof TelegramRequestError) || !error.retryable) return
+        const retryDelay = Math.max(
+          error.retryAfterMs ?? 0,
+          fullJitterDelay(attempt, transport.retryBaseMs, transport.retryMaxMs, random),
+        )
+        attempt += 1
+        try {
+          await wait(retryDelay, signal)
+        } catch {
+          // Lifecycle cancellation is the only supported rejection from wait().
+          return
+        }
       }
     }
   }
 
   return {
     async start(options) {
-      await call('getMe', {})
-      await call('deleteWebhook', { drop_pending_updates: false })
-      running = true
-      options?.onStart?.(undefined)
-      polling = poll()
-      void polling
+      if (initialAttempt !== undefined) return initialAttempt
+      const controller = new AbortController()
+      lifecycle = controller
+      let settled = false
+      let resolveInitial!: () => void
+      let rejectInitial!: (error: unknown) => void
+      initialAttempt = new Promise<void>((resolve, reject) => {
+        resolveInitial = resolve
+        rejectInitial = reject
+      })
+      const settleInitial = (error?: unknown) => {
+        if (settled) return
+        settled = true
+        if (error === undefined) resolveInitial()
+        else rejectInitial(error)
+      }
+      const loop = supervise(controller.signal, options, settleInitial)
+      supervisor = loop
+      void loop.finally(() => {
+        if (supervisor !== loop) return
+        supervisor = undefined
+        lifecycle = undefined
+        initialAttempt = undefined
+        reportListenerError = undefined
+      })
+      return initialAttempt
     },
     on(filter, listener) {
       let set = listeners.get(filter)
@@ -264,8 +338,8 @@ export function createFetchBot(
     },
     apiSendMessage: send,
     async stop() {
-      running = false
-      await polling?.catch(() => {})
+      lifecycle?.abort(new Error('telegram bot stopped'))
+      await supervisor
     },
   }
 }
@@ -343,4 +417,47 @@ function requestError(
     errorCode,
     retryAfterMs,
   )
+}
+
+function fullJitterDelay(
+  attempt: number,
+  baseMs: number,
+  maxMs: number,
+  random: () => number,
+): number {
+  const cap = Math.min(maxMs, baseMs * 2 ** Math.min(attempt, 30))
+  const sample = random()
+  const bounded = Number.isFinite(sample) ? Math.max(0, Math.min(1, sample)) : 0
+  return Math.floor(cap * bounded)
+}
+
+function sleepWithSignal(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort)
+      resolve()
+    }, ms)
+    const onAbort = () => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+function invokeStartCallback(callback: ((info: unknown) => void) | undefined): void {
+  try {
+    callback?.(undefined)
+  } catch {
+    // A lifecycle observer cannot break the supervisor it observes.
+  }
+}
+
+function invokeErrorCallback(callback: ((error: unknown) => void) | undefined, error: unknown): void {
+  try {
+    callback?.(error)
+  } catch {
+    // A lifecycle observer cannot break the supervisor it observes.
+  }
 }
