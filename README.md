@@ -121,7 +121,8 @@ pnpm test            # vitest 全量测试
 
 ## 已知限制 / 后续
 
-- [ ] 真实 token / SMTP 网络验证（Phase B）
+- [x] 真实 Telegram token 真机验收（正常发送 / 断网自动恢复，Phase B 已完成）
+- [ ] 真实 SMTP 网络验证（fake e2e 已覆盖协议路径）
 - [ ] Telegram `actions` 回调目前仅 ack（审批联动待做）
 - [ ] schedule `dispatch` 只带 `id`，`prompt` 待接 schedule 读接口
 - [ ] `userQuestions` provider 未注册（Telegram 应答器属另一条线）

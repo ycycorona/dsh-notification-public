@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Notification plugin (System / Email / Telegram) for the DeepSeek Harness — standalone MVP. See notification-plugin-research.md for the design.",
+  "description": "Notification plugin (System / Email / Telegram) for the DeepSeek Harness.",
   "main": "lib/plugin/notifications.js",
   "types": "lib/plugin/notifications.d.ts",
   "exports": {
