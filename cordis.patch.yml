@@ -16,3 +16,4 @@
         taskSucceededEnabled: true
         taskFailedEnabled: true
         subagentTaskEndedEnabled: true
+        includeSessionTitle: true
