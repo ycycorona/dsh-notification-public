@@ -1,5 +1,10 @@
 import { describe, expect, it } from 'vitest'
-import { classify, type SessionEventView, type SessionView } from '../src/triggers/session-classifier.ts'
+import {
+  classify,
+  sessionTitleOf,
+  type SessionEventView,
+  type SessionView,
+} from '../src/triggers/session-classifier.ts'
 
 function session(overrides: Partial<SessionView['header']> = {}): SessionView {
   return {
@@ -13,6 +18,27 @@ function event(type: string, seq: number, data: unknown, time = 1700000000000): 
 }
 
 describe('session-classifier', () => {
+  it('folds the last logged session title', () => {
+    const events = [
+      event('session/title', 1, { title: 'First title' }),
+      event('user/message', 2, {}),
+      event('session/title', 3, { title: 'Latest title' }),
+    ]
+    expect(sessionTitleOf({ ...session(), events })).toBe('Latest title')
+  })
+
+  it('returns undefined without a usable last title', () => {
+    expect(sessionTitleOf(session())).toBeUndefined()
+    expect(sessionTitleOf({ ...session(), events: [] })).toBeUndefined()
+    expect(sessionTitleOf({
+      ...session(),
+      events: [
+        event('session/title', 1, { title: 'Earlier title' }),
+        event('session/title', 2, { title: '   ' }),
+      ],
+    })).toBeUndefined()
+  })
+
   it('classifies approval/asked as approval-required', () => {
     const result = classify(session(), event('approval/asked', 1, { id: 'a1', toolName: 'shell_bash' }))
     expect(result).toMatchObject({ type: 'approval-required', sessionId: 'sess-1' })

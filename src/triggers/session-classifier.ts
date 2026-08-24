@@ -41,6 +41,8 @@ export interface SessionView {
     /** Recursion depth for a subagent child. */
     readonly delegationDepth?: number
   }
+  /** Durable events already appended to the live session. */
+  readonly events?: readonly SessionEventView[]
 }
 
 /** Structural view of one durable session event. */
@@ -65,12 +67,35 @@ interface ToolCallData {
   readonly name: string
 }
 
+/** Narrow data view for `session/title`. */
+interface SessionTitleData {
+  readonly title: string
+}
+
 /** The model-facing tool name that asks the user a structured question. */
 const ASK_USER_QUESTION_TOOL = 'ask_user_question'
 
 /** Whether a session is a subagent child, from its durable header metadata. */
 function isSubagent(session: SessionView): boolean {
   return session.header.origin === 'subagent' || (session.header.delegationDepth ?? 0) > 0
+}
+
+/**
+ * Fold the last logged session title without consulting another service.
+ * @param session - the live session whose durable events are authoritative.
+ * @returns the latest non-empty title, or `undefined` when none is available.
+ */
+export function sessionTitleOf(session: SessionView): string | undefined {
+  const events = session.events
+  if (events === undefined) return undefined
+
+  for (let index = events.length - 1; index >= 0; index -= 1) {
+    const event = events[index]!
+    if (event.type !== 'session/title') continue
+    const title = (event.data as Partial<SessionTitleData> | undefined)?.title
+    return typeof title === 'string' && title.trim().length > 0 ? title : undefined
+  }
+  return undefined
 }
 
 /**

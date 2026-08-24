@@ -15,10 +15,15 @@ const ALL_ENABLED: SessionTriggerConfig = {
   taskSucceededEnabled: true,
   taskFailedEnabled: true,
   subagentTaskEndedEnabled: true,
+  includeSessionTitle: true,
 }
 
 function fakeTriggerContext() {
-  const sessionListeners: Array<(session: { id: string; header: { origin?: 'subagent'; delegationDepth?: number } }, event: { type: string; seq: number; time: number; data: unknown }) => unknown> = []
+  const sessionListeners: Array<(session: {
+    id: string
+    header: { origin?: 'subagent'; delegationDepth?: number }
+    events?: Array<{ type: string; seq: number; time: number; data: unknown }>
+  }, event: { type: string; seq: number; time: number; data: unknown }) => unknown> = []
   const notified: NotificationRequest[] = []
   const ctx = {
     notifications: { notify: vi.fn(async (request: NotificationRequest) => { notified.push(request) }) },
@@ -60,6 +65,43 @@ describe('toNotificationRequest', () => {
     const approval: SessionNotificationEvent = { ...base, type: 'approval-required', turn: undefined }
     expect(toNotificationRequest(approval, ALL_ENABLED)).toMatchObject({ kind: 'approval-request', priority: 'urgent' })
   })
+
+  it.each([
+    ['approval-required', undefined, undefined],
+    ['question-required', undefined, undefined],
+    ['task-succeeded', 2, undefined],
+    ['task-failed', 2, undefined],
+    ['subagent-finished', 2, 'success'],
+  ] as const)('adds the session title to %s notifications', (type, turn, outcome) => {
+    const notificationEvent: SessionNotificationEvent = {
+      ...base,
+      type,
+      turn,
+      outcome,
+    }
+    expect(toNotificationRequest(notificationEvent, ALL_ENABLED, 'Quarterly report')).toMatchObject({
+      body: type === 'task-succeeded' || type === 'task-failed'
+        ? '标题: Quarterly report\n会话: sess-1\n第 2 轮'
+        : '标题: Quarterly report\n会话: sess-1',
+    })
+  })
+
+  it('preserves the old body when the title is absent or disabled', () => {
+    expect(toNotificationRequest(base, ALL_ENABLED)?.body).toBe('会话: sess-1\n第 2 轮')
+    expect(toNotificationRequest(
+      base,
+      { ...ALL_ENABLED, includeSessionTitle: false },
+      'Quarterly report',
+    )?.body).toBe('会话: sess-1\n第 2 轮')
+  })
+
+  it('normalizes and truncates a title before display', () => {
+    const title = `  Quarterly\n\t report  ${'🙂'.repeat(210)}`
+    const expected = `Quarterly report ${'🙂'.repeat(183)}`
+    expect(toNotificationRequest(base, ALL_ENABLED, title)?.body).toBe(
+      `标题: ${expected}\n会话: sess-1\n第 2 轮`,
+    )
+  })
 })
 
 describe('notification-session-trigger', () => {
@@ -70,20 +112,28 @@ describe('notification-session-trigger', () => {
       taskSucceededEnabled: true,
       taskFailedEnabled: true,
       subagentTaskEndedEnabled: true,
+      includeSessionTitle: true,
     })
     expect(Config({ taskSucceededEnabled: false }).taskSucceededEnabled).toBe(false)
+    expect(Config({ includeSessionTitle: false }).includeSessionTitle).toBe(false)
   })
 
   it('subscribes session/event and notifies a completed turn', () => {
     const t = fakeTriggerContext()
     apply(t.ctx, ALL_ENABLED)
     expect(t.ctx.on).toHaveBeenCalledWith('session/event', expect.any(Function))
-    t.sessionListeners[0]!(
-      { id: 'sess-1', header: {} },
-      event('turn/end', 5, { turn: 2, reason: { kind: 'completed' } }),
-    )
+    const completed = event('turn/end', 5, { turn: 2, reason: { kind: 'completed' } })
+    t.sessionListeners[0]!({
+      id: 'sess-1',
+      header: {},
+      events: [event('session/title', 4, { title: 'Profile validation' }), completed],
+    }, completed)
     expect(t.notified).toHaveLength(1)
-    expect(t.notified[0]).toMatchObject({ kind: 'turn-done', title: '✅ 任务完成' })
+    expect(t.notified[0]).toMatchObject({
+      kind: 'turn-done',
+      title: '✅ 任务完成',
+      body: '标题: Profile validation\n会话: sess-1\n第 2 轮',
+    })
   })
 
   it('does not notify disabled kinds', () => {
