@@ -66,10 +66,20 @@ export class TelegramRequestError extends Error {
   }
 }
 
-/** Lifecycle callbacks emitted by a fetch bot start attempt. */
+/** Connection states owned by the fetch bot supervisor. */
+export type TelegramBotConnectionState = 'polling' | 'retrying' | 'failed'
+
+/** Lifecycle callbacks emitted by a fetch bot supervisor. */
 export interface TelegramBotStartOptions {
+  /** Called once after bootstrap first succeeds. */
   readonly onStart?: (info: unknown) => void
+  /** Called for request and listener errors without changing their handling. */
   readonly onError?: (error: unknown) => void
+  /** Called when the supervisor enters a distinct connection state. */
+  readonly onConnectionStateChange?: (
+    state: TelegramBotConnectionState,
+    error?: unknown,
+  ) => void
 }
 
 /** Injectable clock-free primitives used by deterministic supervisor tests. */
@@ -266,6 +276,12 @@ export function createFetchBot(
   ): Promise<void> {
     let bootstrapped = false
     let attempt = 0
+    let connectionState: TelegramBotConnectionState | undefined
+    const setConnectionState = (state: TelegramBotConnectionState, error?: unknown) => {
+      if (connectionState === state) return
+      connectionState = state
+      invokeConnectionStateCallback(startOptions?.onConnectionStateChange, state, error)
+    }
     reportListenerError = (error) => invokeErrorCallback(startOptions?.onError, error)
     while (!signal.aborted) {
       try {
@@ -276,14 +292,20 @@ export function createFetchBot(
           attempt = 0
           settleInitial()
           invokeStartCallback(startOptions?.onStart)
+          setConnectionState('polling')
         }
         await receiveUpdates(signal)
         attempt = 0
+        setConnectionState('polling')
       } catch (error) {
         settleInitial(error)
         if (signal.aborted) return
         invokeErrorCallback(startOptions?.onError, error)
-        if (!(error instanceof TelegramRequestError) || !error.retryable) return
+        if (!(error instanceof TelegramRequestError) || !error.retryable) {
+          setConnectionState('failed', error)
+          return
+        }
+        setConnectionState('retrying', error)
         const retryDelay = Math.max(
           error.retryAfterMs ?? 0,
           fullJitterDelay(attempt, transport.retryBaseMs, transport.retryMaxMs, random),
@@ -457,6 +479,18 @@ function invokeStartCallback(callback: ((info: unknown) => void) | undefined): v
 function invokeErrorCallback(callback: ((error: unknown) => void) | undefined, error: unknown): void {
   try {
     callback?.(error)
+  } catch {
+    // A lifecycle observer cannot break the supervisor it observes.
+  }
+}
+
+function invokeConnectionStateCallback(
+  callback: ((state: TelegramBotConnectionState, error?: unknown) => void) | undefined,
+  state: TelegramBotConnectionState,
+  error?: unknown,
+): void {
+  try {
+    callback?.(state, error)
   } catch {
     // A lifecycle observer cannot break the supervisor it observes.
   }

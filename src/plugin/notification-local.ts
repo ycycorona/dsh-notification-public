@@ -13,7 +13,8 @@ import { SystemProvider } from '../providers/system-provider.ts'
 import type { SystemDispatcher } from '../providers/system-provider.ts'
 import { EmailProvider } from '../providers/email-provider.ts'
 import { TelegramProvider } from '../providers/telegram-provider.ts'
-import { createFetchBot } from '../providers/telegram-bot.ts'
+import type { TelegramConnectionStateChange } from '../providers/telegram-provider.ts'
+import { createFetchBot, TelegramRequestError } from '../providers/telegram-bot.ts'
 import type { TelegramBotLike } from '../providers/telegram-bot.ts'
 import type { TelegramBotTransportOptions } from '../providers/telegram-bot.ts'
 import type { EmailConfig } from '../core/config.ts'
@@ -79,18 +80,24 @@ export class LocalNotificationService extends NotificationService {
 
     if (config.telegramBotTokenRef !== '') {
       const tokenRef = credentialRef(config.telegramBotTokenRef)
-      const botPromise = this.resolveCredential(tokenRef).then((token) =>
-        (deps.telegramBotFactory ?? createFetchBot)(token ?? '', config.telegramApiBaseUrl, {
-          requestTimeoutMs: config.telegramRequestTimeoutMs,
-          longPollTimeoutSeconds: config.telegramLongPollTimeoutSeconds,
-          retryBaseMs: config.telegramRetryBaseMs,
-          retryMaxMs: config.telegramRetryMaxMs,
-        }),
-      )
+      let botPromise: Promise<TelegramBotLike> | undefined
+      const resolveBot = () => {
+        botPromise ??= this.resolveCredential(tokenRef).then((token) => {
+          if (token === undefined || token === '') throw new MissingTelegramCredentialError()
+          return (deps.telegramBotFactory ?? createFetchBot)(token, config.telegramApiBaseUrl, {
+            requestTimeoutMs: config.telegramRequestTimeoutMs,
+            longPollTimeoutSeconds: config.telegramLongPollTimeoutSeconds,
+            retryBaseMs: config.telegramRetryBaseMs,
+            retryMaxMs: config.telegramRetryMaxMs,
+          })
+        })
+        return botPromise
+      }
       const provider = new TelegramProvider({
-        botFactory: () => botPromise,
+        botFactory: resolveBot,
         allowedChatIds: config.telegramAllowedChatIds,
         defaultChatId: config.telegramDefaultChatId === 0 ? undefined : config.telegramDefaultChatId,
+        onConnectionStateChange: (change) => this.logTelegramConnectionState(change),
       })
       this.telegram = provider
       this.bus.register(provider)
@@ -115,17 +122,43 @@ export class LocalNotificationService extends NotificationService {
   async startTelegram(): Promise<void> {
     try {
       await this.telegram?.start()
-    } catch (error) {
-      // A transient Telegram outage must not take down the whole harness.
-      // The provider is still configured, so delivery keeps attempting (and
-      // reports `ok: false` until the API recovers); only long polling is lost.
-      this.ctx.logger.warn(`notification: telegram startup failed, continuing without long polling: ${String(error)}`)
+    } catch {
+      // Connection-state transitions own failure logging; startup remains fail-soft.
     }
   }
 
   async dispose(): Promise<void> {
     await this.bus.dispose()
   }
+
+  private logTelegramConnectionState(change: TelegramConnectionStateChange): void {
+    if (change.state === 'retrying') {
+      this.ctx.logger.warn(`notification: telegram long polling unavailable; retrying in background: ${telegramFailureSummary(change.error)}`)
+      return
+    }
+    if (change.state === 'failed') {
+      this.ctx.logger.warn(`notification: telegram long polling stopped after a permanent failure: ${telegramFailureSummary(change.error)}`)
+      return
+    }
+    if (change.state === 'polling' && change.previousState === 'retrying') {
+      this.ctx.logger.info('notification: telegram long polling recovered')
+    }
+  }
+}
+
+class MissingTelegramCredentialError extends Error {
+  readonly name = 'MissingTelegramCredentialError'
+
+  constructor() {
+    super('configured Telegram bot credential could not be resolved')
+  }
+}
+
+function telegramFailureSummary(error: unknown): string {
+  if (error instanceof TelegramRequestError || error instanceof MissingTelegramCredentialError) {
+    return error.message
+  }
+  return error instanceof Error ? error.name : 'unknown error'
 }
 
 /** Cordis entry point: register the service and start telegram if configured. */

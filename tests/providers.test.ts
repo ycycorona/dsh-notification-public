@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import { NotificationService } from '../src/core/notification-service.ts'
 import { SystemProvider, type SystemDispatcher } from '../src/providers/system-provider.ts'
 import { TelegramProvider, type TelegramBotLike } from '../src/providers/telegram-provider.ts'
-import { createFetchBot } from '../src/providers/telegram-bot.ts'
+import { createFetchBot, TelegramRequestError } from '../src/providers/telegram-bot.ts'
+import type { TelegramBotStartOptions } from '../src/providers/telegram-bot.ts'
 import { EmailProvider } from '../src/providers/email-provider.ts'
 import type { PreparedDelivery } from '../src/core/types.ts'
 
@@ -22,12 +23,16 @@ async function waitForCondition(condition: () => boolean, timeoutMs = 1000): Pro
   }
 }
 
-function fakeBot(): TelegramBotLike & { sent: Array<{ chatId: number; text: string }> } {
+function fakeBot(): TelegramBotLike & {
+  start: ReturnType<typeof vi.fn>
+  on: ReturnType<typeof vi.fn>
+  sent: Array<{ chatId: number; text: string }>
+} {
   const sent: Array<{ chatId: number; text: string }> = []
   let nextId = 100
   return {
-    async start() {},
-    on() {},
+    start: vi.fn(async () => {}),
+    on: vi.fn(),
     async apiSendMessage(chatId, text) {
       sent.push({ chatId, text })
       return { message_id: nextId++ }
@@ -196,6 +201,7 @@ describe('TelegramProvider', () => {
   it('recovers bootstrap after a retryable 502 without another start call', async () => {
     let getMeCalls = 0
     let getUpdatesCalls = 0
+    const states: string[] = []
     vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
       const method = url.split('/').at(-1)
       if (method === 'getMe') {
@@ -222,9 +228,43 @@ describe('TelegramProvider', () => {
       { random: () => 1 },
     )
     try {
-      await expect(bot.start()).rejects.toMatchObject({ retryable: true, httpStatus: 502 })
+      await expect(bot.start({
+        onConnectionStateChange: (state) => states.push(state),
+      })).rejects.toMatchObject({ retryable: true, httpStatus: 502 })
       await waitForCondition(() => getUpdatesCalls > 0)
       expect(getMeCalls).toBe(2)
+      expect(states).toEqual(['retrying', 'polling'])
+    } finally {
+      await bot.stop()
+      vi.unstubAllGlobals()
+    }
+  })
+
+  it('reports polling recovery after a retryable getUpdates failure', async () => {
+    let getUpdatesCalls = 0
+    const states: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = url.split('/').at(-1)
+      if (method !== 'getUpdates') return telegramResponse({ ok: true, result: true })
+      getUpdatesCalls += 1
+      if (getUpdatesCalls === 1) {
+        return telegramResponse({ ok: false, error_code: 502, description: 'Bad Gateway' }, 502)
+      }
+      if (getUpdatesCalls === 2) return telegramResponse({ ok: true, result: [] })
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), { once: true })
+      })
+    }))
+    const bot = createFetchBot(
+      '123:FAKE',
+      'https://example.invalid',
+      { retryBaseMs: 1, retryMaxMs: 1 },
+      { random: () => 1 },
+    )
+    try {
+      await bot.start({ onConnectionStateChange: (state) => states.push(state) })
+      await waitForCondition(() => getUpdatesCalls >= 2)
+      expect(states).toEqual(['polling', 'retrying', 'polling'])
     } finally {
       await bot.stop()
       vi.unstubAllGlobals()
@@ -287,15 +327,19 @@ describe('TelegramProvider', () => {
 
   it('does not retry a permanent bootstrap error', async () => {
     let calls = 0
+    const states: string[] = []
     vi.stubGlobal('fetch', vi.fn(async () => {
       calls += 1
       return telegramResponse({ ok: false, error_code: 401, description: 'Unauthorized' }, 401)
     }))
     const bot = createFetchBot('123:FAKE', 'https://example.invalid')
     try {
-      await expect(bot.start()).rejects.toMatchObject({ retryable: false })
+      await expect(bot.start({
+        onConnectionStateChange: (state) => states.push(state),
+      })).rejects.toMatchObject({ retryable: false })
       await new Promise((resolve) => setTimeout(resolve, 20))
       expect(calls).toBe(1)
+      expect(states).toEqual(['failed'])
     } finally {
       await bot.stop()
       vi.unstubAllGlobals()
@@ -422,9 +466,9 @@ describe('TelegramProvider', () => {
     const bot = fakeBot()
     const provider = new TelegramProvider({ bot, allowedChatIds: [], autoAdmitOnStart: true })
     let listener: ((ctx: unknown) => Promise<unknown>) | undefined
-    bot.on = (filter, l) => {
+    bot.on.mockImplementation((filter, l) => {
       if (filter === 'message:text') listener = l
-    }
+    })
     await provider.start()
     const replied: string[] = []
     await listener!({
@@ -435,6 +479,89 @@ describe('TelegramProvider', () => {
     })
     expect(provider.isAdmitted(999)).toBe(true)
     expect(replied[0]).toContain('已连接')
+  })
+
+  it('merges concurrent starts and registers handlers once', async () => {
+    const bot = fakeBot()
+    let release!: () => void
+    bot.start.mockImplementation(async () => await new Promise<void>((resolve) => {
+      release = resolve
+    }))
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1] })
+
+    const first = provider.start()
+    const second = provider.start()
+    await waitForCondition(() => bot.start.mock.calls.length === 1)
+    expect(bot.on).toHaveBeenCalledTimes(2)
+    release()
+    await Promise.all([first, second])
+    await provider.start()
+
+    expect(bot.start).toHaveBeenCalledTimes(1)
+    expect(bot.on).toHaveBeenCalledTimes(2)
+    expect(provider.connectionState).toBe('polling')
+  })
+
+  it('reports retry and recovery states without changing outbound availability', async () => {
+    const bot = fakeBot()
+    let startOptions: TelegramBotStartOptions | undefined
+    const retryable = new TelegramRequestError(
+      'Telegram API getMe api HTTP 502 code 502: Bad Gateway',
+      'getMe',
+      'api',
+      true,
+      502,
+      502,
+    )
+    bot.start.mockImplementation(async (options?: TelegramBotStartOptions) => {
+      startOptions = options
+      options?.onConnectionStateChange?.('retrying', retryable)
+      throw retryable
+    })
+    const states: string[] = []
+    const provider = new TelegramProvider({
+      bot,
+      allowedChatIds: [1],
+      onConnectionStateChange: ({ state }) => states.push(state),
+    })
+
+    expect(provider.available).toBe(true)
+    await expect(provider.start()).rejects.toBe(retryable)
+    expect(provider.connectionState).toBe('retrying')
+    expect(provider.available).toBe(true)
+    startOptions?.onConnectionStateChange?.('polling')
+
+    expect(provider.connectionState).toBe('polling')
+    expect(states).toEqual(['connecting', 'retrying', 'polling'])
+  })
+
+  it('retries a failed provider without registering duplicate handlers', async () => {
+    const bot = fakeBot()
+    const permanent = new TelegramRequestError(
+      'Telegram API getMe api HTTP 401 code 401: Unauthorized',
+      'getMe',
+      'api',
+      false,
+      401,
+      401,
+    )
+    bot.start
+      .mockImplementationOnce(async (options?: TelegramBotStartOptions) => {
+        options?.onConnectionStateChange?.('failed', permanent)
+        throw permanent
+      })
+      .mockResolvedValueOnce(undefined)
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1] })
+
+    await expect(provider.start()).rejects.toBe(permanent)
+    expect(provider.connectionState).toBe('failed')
+    await provider.start()
+
+    expect(provider.connectionState).toBe('polling')
+    expect(bot.start).toHaveBeenCalledTimes(2)
+    expect(bot.on).toHaveBeenCalledTimes(2)
+    await provider.stop()
+    expect(provider.connectionState).toBe('stopped')
   })
 })
 

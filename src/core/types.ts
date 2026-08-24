@@ -100,7 +100,7 @@ export interface PreparedDelivery {
 /** What a provider implements. One instance per channel. */
 export interface NotificationProvider {
   readonly channel: NotificationChannel
-  /** Whether the provider can deliver right now (configured, healthy). */
+  /** Whether routing should attempt delivery; each provider defines readiness. */
   readonly available: boolean
   /** Deliver one prepared unit. Must reject on failure; must not throw sync. */
   deliver(delivery: PreparedDelivery): Promise<NotificationResult>

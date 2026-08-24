@@ -2,7 +2,8 @@ import { describe, expect, it, vi } from 'vitest'
 import type { Context } from '@deepseek-ai/cordis'
 import { NotificationSettingsSchema } from '../src/plugin/config.ts'
 import { LocalNotificationService } from '../src/plugin/notification-local.ts'
-import type { TelegramBotLike } from '../src/providers/telegram-bot.ts'
+import { TelegramRequestError } from '../src/providers/telegram-bot.ts'
+import type { TelegramBotLike, TelegramBotStartOptions } from '../src/providers/telegram-bot.ts'
 
 function fakeBot(): TelegramBotLike & { start: ReturnType<typeof vi.fn>; stop: ReturnType<typeof vi.fn> } {
   return {
@@ -17,7 +18,7 @@ function fakeCtx() {
   const cleanups: Array<() => unknown> = []
   const ctx = {
     reflect: { provide: vi.fn() },
-    logger: { warn: vi.fn() },
+    logger: { warn: vi.fn(), info: vi.fn() },
     effect: vi.fn((fn: () => unknown) => {
       const result = fn()
       if (typeof result === 'function') cleanups.push(result as () => unknown)
@@ -85,6 +86,50 @@ describe('LocalNotificationService', () => {
     })
     await expect(service.startTelegram()).resolves.toBeUndefined()
     expect(ctx.logger.warn).toHaveBeenCalled()
+  })
+
+  it('logs one retry warning and one recovery message per state transition', async () => {
+    const bot = fakeBot()
+    const retryable = new TelegramRequestError(
+      'Telegram API getUpdates api HTTP 502 code 502: Bad Gateway',
+      'getUpdates',
+      'api',
+      true,
+      502,
+      502,
+    )
+    bot.start.mockImplementation(async (options?: TelegramBotStartOptions) => {
+      options?.onConnectionStateChange?.('retrying', retryable)
+      options?.onConnectionStateChange?.('retrying', retryable)
+      options?.onConnectionStateChange?.('polling')
+    })
+    const { ctx } = fakeCtx()
+    const service = new LocalNotificationService(ctx, fullConfig(), {
+      resolveCredential: async () => 'tok',
+      telegramBotFactory: () => bot,
+      systemDispatcher: { available: true, send: async () => {} },
+    })
+
+    await service.startTelegram()
+
+    expect(ctx.logger.warn).toHaveBeenCalledTimes(1)
+    expect(ctx.logger.info).toHaveBeenCalledWith('notification: telegram long polling recovered')
+  })
+
+  it('does not create a bot when the configured credential is missing', async () => {
+    const factory = vi.fn(() => fakeBot())
+    const { ctx } = fakeCtx()
+    const service = new LocalNotificationService(ctx, fullConfig(), {
+      resolveCredential: async () => undefined,
+      telegramBotFactory: factory,
+      systemDispatcher: { available: true, send: async () => {} },
+    })
+
+    await expect(service.startTelegram()).resolves.toBeUndefined()
+
+    expect(factory).not.toHaveBeenCalled()
+    expect(service.availableChannels()).toContain('telegram')
+    expect(ctx.logger.warn).toHaveBeenCalledWith(expect.stringContaining('credential could not be resolved'))
   })
 
   it('stops telegram when the effect cleanup runs', async () => {

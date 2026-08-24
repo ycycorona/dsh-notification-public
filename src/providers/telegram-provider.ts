@@ -2,10 +2,10 @@
  * Telegram provider — long-polling bot (research §4.3).
  *
  * MVP responsibilities:
- * - long polling (outbound; no public host, no TLS) via grammY
+ * - inbound long polling through the zero-dependency fetch bot
  * - `/start` captures the user's chat id and admits it to the whitelist
  * - `sendMessage` with optional inline keyboard for `actions`
- * - rate-limit friendliness: a per-target send queue keeps ≤1 msg/s
+ * - best-effort per-target spacing for non-concurrent sends
  * - failure isolation: send errors become `ok:false`, never reject the caller
  *
  * The provider depends on a minimal `TelegramBotLike` seam so tests can inject
@@ -16,10 +16,29 @@
  */
 import type { NotificationProvider, NotificationResult, PreparedDelivery } from '../core/types.ts'
 import { createFetchBot } from './telegram-bot.ts'
-import type { SendOptions, TelegramBotLike } from './telegram-bot.ts'
+import type {
+  SendOptions,
+  TelegramBotConnectionState,
+  TelegramBotLike,
+} from './telegram-bot.ts'
 
 export type { InlineKey, SendOptions, TelegramBotLike } from './telegram-bot.ts'
 export { createFetchBot } from './telegram-bot.ts'
+
+/** Inbound Telegram long-polling state, independent from outbound availability. */
+export type TelegramConnectionState =
+  | 'stopped'
+  | 'connecting'
+  | 'polling'
+  | 'retrying'
+  | 'failed'
+
+/** One distinct provider connection-state transition. */
+export interface TelegramConnectionStateChange {
+  readonly previousState: TelegramConnectionState
+  readonly state: TelegramConnectionState
+  readonly error?: unknown
+}
 
 export interface TelegramProviderOptions {
   /** A ready bot. Mutually exclusive with {@link botFactory}; takes precedence. */
@@ -34,6 +53,8 @@ export interface TelegramProviderOptions {
   readonly autoAdmitOnStart?: boolean
   /** Optional listener for newly admitted chat ids (e.g. persist to settings). */
   readonly onChatAdmitted?: (chatId: number) => void
+  /** Optional observer for distinct inbound connection-state transitions. */
+  readonly onConnectionStateChange?: (change: TelegramConnectionStateChange) => void
 }
 
 /** Production convenience: build + start a real fetch bot provider. */
@@ -55,9 +76,14 @@ export class TelegramProvider implements NotificationProvider {
   private readonly defaultChatId?: number
   private readonly autoAdmitOnStart: boolean
   private readonly onChatAdmitted?: (chatId: number) => void
+  private readonly onConnectionStateChange?: (change: TelegramConnectionStateChange) => void
+  private readonly configured: boolean
   /** Per-target last send timestamp; keeps ≤1 msg/s per chat. */
   private readonly lastSendAt = new Map<number, number>()
-  private started = false
+  private state: TelegramConnectionState = 'stopped'
+  private startPromise?: Promise<void>
+  private stopPromise?: Promise<void>
+  private handlersBot?: TelegramBotLike
 
   constructor(options: TelegramProviderOptions) {
     this.bot = options.bot
@@ -66,38 +92,83 @@ export class TelegramProvider implements NotificationProvider {
     this.defaultChatId = options.defaultChatId
     this.autoAdmitOnStart = options.autoAdmitOnStart ?? false
     this.onChatAdmitted = options.onChatAdmitted
+    this.onConnectionStateChange = options.onConnectionStateChange
+    this.configured = options.bot !== undefined || options.botFactory !== undefined
   }
 
+  /** Whether outbound Telegram delivery is configured, regardless of polling health. */
   get available(): boolean {
-    return this.started || this.allowed.size > 0
+    return this.configured
+  }
+
+  /** Current inbound long-polling lifecycle state. */
+  get connectionState(): TelegramConnectionState {
+    return this.state
   }
 
   isAdmitted(chatId: number): boolean {
     return this.allowed.has(chatId)
   }
 
-  /** Start long polling and register handlers. Idempotent. */
+  /** Start long polling; concurrent calls share one attempt and one handler set. */
   async start(): Promise<void> {
-    if (this.started) return
-    const bot = this.bot ?? await this.botFactory?.()
-    if (bot === undefined) {
-      throw new Error('telegram bot is not configured (provide bot or botFactory)')
+    await this.stopPromise
+    if (this.state === 'polling' || this.state === 'retrying') return
+    if (this.startPromise !== undefined) return this.startPromise
+    const attempt = this.startOnce()
+    this.startPromise = attempt
+    try {
+      await attempt
+    } finally {
+      if (this.startPromise === attempt) this.startPromise = undefined
     }
-    this.bot = bot
-    this.started = true
+  }
+
+  private async startOnce(): Promise<void> {
+    this.setConnectionState('connecting')
+    try {
+      const bot = this.bot ?? await this.botFactory?.()
+      if (bot === undefined) {
+        throw new Error('telegram bot is not configured (provide bot or botFactory)')
+      }
+      this.bot = bot
+      this.registerHandlers(bot)
+      await bot.start({
+        onConnectionStateChange: (state, error) => this.handleBotConnectionState(state, error),
+      })
+      if (this.state === 'connecting') this.setConnectionState('polling')
+    } catch (error) {
+      if (this.state === 'connecting') this.setConnectionState('failed', error)
+      throw error
+    }
+  }
+
+  private registerHandlers(bot: TelegramBotLike): void {
+    if (this.handlersBot === bot) return
+    this.handlersBot = bot
     bot.on('message:text', async (raw) => {
       await this.handleMessage(raw)
     })
     bot.on('callback_query:data', async (raw) => {
       await this.handleCallback(raw)
     })
-    await bot.start()
   }
 
   async stop(): Promise<void> {
-    if (!this.started) return
-    this.started = false
+    if (this.stopPromise !== undefined) return this.stopPromise
+    const stopping = this.stopOnce()
+    this.stopPromise = stopping
+    try {
+      await stopping
+    } finally {
+      if (this.stopPromise === stopping) this.stopPromise = undefined
+    }
+  }
+
+  private async stopOnce(): Promise<void> {
+    await this.startPromise?.catch(() => {})
     await this.bot?.stop()
+    this.setConnectionState('stopped')
   }
 
   async dispose(): Promise<void> {
@@ -198,6 +269,21 @@ export class TelegramProvider implements NotificationProvider {
     await ctx.answerCallbackQuery?.('已收到')
     // MVP: actions are acknowledged only. Future wiring (approval grants)
     // maps callback data back to the harness approval/userQuestions answer.
+  }
+
+  private handleBotConnectionState(state: TelegramBotConnectionState, error?: unknown): void {
+    this.setConnectionState(state, error)
+  }
+
+  private setConnectionState(state: TelegramConnectionState, error?: unknown): void {
+    if (this.state === state) return
+    const previousState = this.state
+    this.state = state
+    try {
+      this.onConnectionStateChange?.({ previousState, state, error })
+    } catch {
+      // A state observer cannot break the provider lifecycle it observes.
+    }
   }
 }
 
