@@ -5,7 +5,7 @@
  * - inbound long polling through the zero-dependency fetch bot
  * - `/start` captures the user's chat id and admits it to the whitelist
  * - `sendMessage` with optional inline keyboard for `actions`
- * - best-effort per-target spacing for non-concurrent sends
+ * - per-chat serialization with a one-second minimum send interval
  * - failure isolation: send errors become `ok:false`, never reject the caller
  *
  * The provider depends on a minimal `TelegramBotLike` seam so tests can inject
@@ -15,7 +15,7 @@
  * library types into the notification core.
  */
 import type { NotificationProvider, NotificationResult, PreparedDelivery } from '../core/types.ts'
-import { createFetchBot } from './telegram-bot.ts'
+import { createFetchBot, TelegramRequestError } from './telegram-bot.ts'
 import type {
   SendOptions,
   TelegramBotConnectionState,
@@ -24,6 +24,8 @@ import type {
 
 export type { InlineKey, SendOptions, TelegramBotLike } from './telegram-bot.ts'
 export { createFetchBot } from './telegram-bot.ts'
+
+const TELEGRAM_CHAT_SEND_INTERVAL_MS = 1_000
 
 /** Inbound Telegram long-polling state, independent from outbound availability. */
 export type TelegramConnectionState =
@@ -78,8 +80,9 @@ export class TelegramProvider implements NotificationProvider {
   private readonly onChatAdmitted?: (chatId: number) => void
   private readonly onConnectionStateChange?: (change: TelegramConnectionStateChange) => void
   private readonly configured: boolean
-  /** Per-target last send timestamp; keeps ≤1 msg/s per chat. */
+  /** Per-target last send timestamp and queue tail keep sends ordered and spaced. */
   private readonly lastSendAt = new Map<number, number>()
+  private readonly sendTails = new Map<number, Promise<void>>()
   private state: TelegramConnectionState = 'stopped'
   private startPromise?: Promise<void>
   private stopPromise?: Promise<void>
@@ -196,9 +199,7 @@ export class TelegramProvider implements NotificationProvider {
               },
             }
           : { parseMode: 'HTML' }
-      // Space sends so we never exceed the ~1 msg/s per-chat floor.
-      await this.spaceSend(chatId)
-      const sent = await this.requireBot().apiSendMessage(chatId, text, params)
+      const sent = await this.enqueueSend(chatId, () => this.sendWithRetry(chatId, text, params))
       return { channel: 'telegram', ok: true, messageId: String(sent.message_id) }
     } catch (error) {
       return {
@@ -224,14 +225,43 @@ export class TelegramProvider implements NotificationProvider {
     return this.defaultChatId
   }
 
-  private async spaceSend(chatId: number): Promise<void> {
+  private enqueueSend<T>(chatId: number, send: () => Promise<T>): Promise<T> {
+    const previous = this.sendTails.get(chatId) ?? Promise.resolve()
+    const result = previous.then(send)
+    const tail = result.then(() => {}, () => {})
+    this.sendTails.set(chatId, tail)
+    void tail.then(() => {
+      if (this.sendTails.get(chatId) === tail) this.sendTails.delete(chatId)
+    })
+    return result
+  }
+
+  private async sendWithRetry(
+    chatId: number,
+    text: string,
+    params: SendOptions,
+  ): Promise<{ message_id: number }> {
+    try {
+      return await this.sendAttempt(chatId, text, params)
+    } catch (error) {
+      if (!isRetryableSendRateLimit(error)) throw error
+      await new Promise((resolve) => setTimeout(resolve, error.retryAfterMs))
+      return this.sendAttempt(chatId, text, params)
+    }
+  }
+
+  private async sendAttempt(
+    chatId: number,
+    text: string,
+    params: SendOptions,
+  ): Promise<{ message_id: number }> {
     const last = this.lastSendAt.get(chatId) ?? 0
     const elapsed = Date.now() - last
-    const floorMs = 1000
-    if (elapsed < floorMs) {
-      await new Promise((r) => setTimeout(r, floorMs - elapsed))
+    if (elapsed < TELEGRAM_CHAT_SEND_INTERVAL_MS) {
+      await new Promise((resolve) => setTimeout(resolve, TELEGRAM_CHAT_SEND_INTERVAL_MS - elapsed))
     }
     this.lastSendAt.set(chatId, Date.now())
+    return this.requireBot().apiSendMessage(chatId, text, params)
   }
 
   private async handleMessage(raw: unknown): Promise<void> {
@@ -285,6 +315,12 @@ export class TelegramProvider implements NotificationProvider {
       // A state observer cannot break the provider lifecycle it observes.
     }
   }
+}
+
+function isRetryableSendRateLimit(error: unknown): error is TelegramRequestError & { retryAfterMs: number } {
+  return error instanceof TelegramRequestError
+    && (error.errorCode === 429 || error.httpStatus === 429)
+    && error.retryAfterMs !== undefined
 }
 
 /** Stable prefix for action callback data so payloads survive routing. */

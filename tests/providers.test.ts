@@ -26,6 +26,7 @@ async function waitForCondition(condition: () => boolean, timeoutMs = 1000): Pro
 function fakeBot(): TelegramBotLike & {
   start: ReturnType<typeof vi.fn>
   on: ReturnType<typeof vi.fn>
+  apiSendMessage: ReturnType<typeof vi.fn>
   sent: Array<{ chatId: number; text: string }>
 } {
   const sent: Array<{ chatId: number; text: string }> = []
@@ -33,10 +34,10 @@ function fakeBot(): TelegramBotLike & {
   return {
     start: vi.fn(async () => {}),
     on: vi.fn(),
-    async apiSendMessage(chatId, text) {
+    apiSendMessage: vi.fn(async (chatId: number, text: string) => {
       sent.push({ chatId, text })
       return { message_id: nextId++ }
-    },
+    }),
     async stop() {},
     sent,
   }
@@ -562,6 +563,138 @@ describe('TelegramProvider', () => {
     expect(bot.on).toHaveBeenCalledTimes(2)
     await provider.stop()
     expect(provider.connectionState).toBe('stopped')
+  })
+
+  it('serializes concurrent sends to one chat at one-second intervals', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    try {
+      const bot = fakeBot()
+      const starts: number[] = []
+      bot.apiSendMessage.mockImplementation(async () => {
+        starts.push(Date.now())
+        return { message_id: starts.length }
+      })
+      const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+
+      const first = provider.deliver({ channel: 'telegram', title: 'a', body: 'a' })
+      const second = provider.deliver({ channel: 'telegram', title: 'b', body: 'b' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(starts).toEqual([10_000])
+      await vi.advanceTimersByTimeAsync(999)
+      expect(starts).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(1)
+
+      await expect(Promise.all([first, second])).resolves.toMatchObject([{ ok: true }, { ok: true }])
+      expect(starts).toEqual([10_000, 11_000])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not serialize sends to different chats behind one queue', async () => {
+    const bot = fakeBot()
+    let inFlight = 0
+    let maxInFlight = 0
+    let release!: () => void
+    const released = new Promise<void>((resolve) => {
+      release = resolve
+    })
+    bot.apiSendMessage.mockImplementation(async () => {
+      inFlight += 1
+      maxInFlight = Math.max(maxInFlight, inFlight)
+      await released
+      inFlight -= 1
+      return { message_id: 1 }
+    })
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1, 2] })
+
+    const first = provider.deliver({ channel: 'telegram', title: 'a', body: 'a', target: '1' })
+    const second = provider.deliver({ channel: 'telegram', title: 'b', body: 'b', target: '2' })
+    await waitForCondition(() => inFlight === 2)
+    release()
+    await Promise.all([first, second])
+
+    expect(maxInFlight).toBe(2)
+  })
+
+  it('waits for retry_after and retries an explicit 429 once', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    try {
+      const bot = fakeBot()
+      const rateLimit = new TelegramRequestError(
+        'Telegram API sendMessage api HTTP 429 code 429: Too Many Requests',
+        'sendMessage',
+        'api',
+        true,
+        429,
+        429,
+        2_000,
+      )
+      const starts: number[] = []
+      bot.apiSendMessage
+        .mockImplementationOnce(async () => {
+          starts.push(Date.now())
+          throw rateLimit
+        })
+        .mockImplementationOnce(async () => {
+          starts.push(Date.now())
+          return { message_id: 2 }
+        })
+      const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+
+      const delivery = provider.deliver({ channel: 'telegram', title: 'a', body: 'a' })
+      await vi.advanceTimersByTimeAsync(1_999)
+      expect(starts).toEqual([10_000])
+      await vi.advanceTimersByTimeAsync(1)
+
+      await expect(delivery).resolves.toMatchObject({ ok: true, messageId: '2' })
+      expect(starts).toEqual([10_000, 12_000])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('returns the second 429 without a third send attempt', async () => {
+    vi.useFakeTimers()
+    vi.setSystemTime(10_000)
+    try {
+      const bot = fakeBot()
+      const rateLimit = new TelegramRequestError(
+        'Telegram API sendMessage api HTTP 429 code 429: Too Many Requests',
+        'sendMessage',
+        'api',
+        true,
+        429,
+        429,
+        1_000,
+      )
+      bot.apiSendMessage.mockRejectedValue(rateLimit)
+      const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+
+      const delivery = provider.deliver({ channel: 'telegram', title: 'a', body: 'a' })
+      await vi.advanceTimersByTimeAsync(1_000)
+
+      await expect(delivery).resolves.toMatchObject({ ok: false })
+      expect(bot.apiSendMessage).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it.each([
+    new TelegramRequestError('network request failed', 'sendMessage', 'network', true),
+    new TelegramRequestError('request timed out', 'sendMessage', 'timeout', true),
+    new TelegramRequestError('Bad Gateway', 'sendMessage', 'api', true, 502, 502),
+  ])('does not retry an ambiguous send failure: $kind', async (failure) => {
+    const bot = fakeBot()
+    bot.apiSendMessage.mockRejectedValue(failure)
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1], defaultChatId: 1 })
+
+    await expect(provider.deliver({ channel: 'telegram', title: 'a', body: 'a' }))
+      .resolves.toMatchObject({ ok: false })
+    expect(bot.apiSendMessage).toHaveBeenCalledTimes(1)
   })
 })
 
