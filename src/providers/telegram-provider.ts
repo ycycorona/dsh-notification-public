@@ -113,7 +113,11 @@ export class TelegramProvider implements NotificationProvider {
     return this.allowed.has(chatId)
   }
 
-  /** Start long polling; concurrent calls share one attempt and one handler set. */
+  /**
+   * Start long polling; concurrent calls share one attempt and one handler set.
+   * A retryable first failure rejects this call while the bot supervisor keeps
+   * reconnecting and reports later state transitions.
+   */
   async start(): Promise<void> {
     await this.stopPromise
     if (this.state === 'polling' || this.state === 'retrying') return
@@ -157,6 +161,7 @@ export class TelegramProvider implements NotificationProvider {
     })
   }
 
+  /** Stop the active supervisor after any in-flight start attempt settles. */
   async stop(): Promise<void> {
     if (this.stopPromise !== undefined) return this.stopPromise
     const stopping = this.stopOnce()

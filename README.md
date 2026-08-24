@@ -2,8 +2,6 @@
 
 为 DeepSeek Harness 提供外部通知能力的独立 Cordis 插件（**System / Email / Telegram** 三通道）。
 
-> 状态：**Phase A 完成**——已可通过 `dsh plugin add` 装载并正确组合。真实 Telegram / SMTP 网络验证（Phase B）待做。
-
 ## 是什么
 
 Harness 现有的"通知"都是 in-session 模型通知，没有外部通道。本插件补上"外部投递"这一层：后台任务完成、定时提醒到期、agent 等待批准时，把消息送到系统通知 / 邮件 / Telegram。
@@ -78,6 +76,10 @@ refs:
     telegramBotTokenRef: DSH_NOTIFY_TELEGRAM_BOT_TOKEN
     telegramAllowedChatIds: [你的chat_id]
     telegramDefaultChatId: 你的chat_id
+    telegramRequestTimeoutMs: 10000
+    telegramLongPollTimeoutSeconds: 30
+    telegramRetryBaseMs: 1000
+    telegramRetryMaxMs: 30000
 ```
 
 | 字段 | 说明 |
@@ -87,14 +89,26 @@ refs:
 | telegramAllowedChatIds | 白名单 chat id（安全边界） |
 | telegramDefaultChatId | 未指定 target 时的默认 chat |
 | telegramApiBaseUrl | 自建 bot API 地址 |
+| telegramRequestTimeoutMs | 短请求客户端超时，默认 10000 ms |
+| telegramLongPollTimeoutSeconds | `getUpdates` 服务端长轮询时间，默认 30 秒 |
+| telegramRetryBaseMs | 连接瞬时失败的指数退避基数，默认 1000 ms |
+| telegramRetryMaxMs | 连接退避上限，默认 30000 ms |
 | emailHost / emailPort / emailSecure / emailUserRef / emailPasswordRef / emailFrom / emailTo | SMTP 配置 |
+
+### Telegram 故障语义
+
+- fetch bot 用单一 supervisor 管理 `getMe → deleteWebhook → getUpdates`。network、timeout、408、409、429 和 5xx 进入有上限的指数退避并使用 full jitter；429 的等待时间不小于 `retry_after`。
+- 401/403/404 等永久错误停止长轮询。local service 保持 fail-soft，Telegram 故障不会阻止 DSH 启动。
+- 入站连接状态为 `stopped / connecting / polling / retrying / failed`；`available` 只表示 Telegram 出站已配置，不代表长轮询健康。
+- 同一 chat 的出站请求按 Promise 队列串行，相邻尝试至少间隔一秒。只有明确且带 `retry_after` 的 429 自动重试一次；network、timeout 和 5xx 不重发，避免重复通知。
+- dispose 会中止 supervisor 持有的 fetch 或退避并等待其退出。无法解析 token 凭证时不会创建空 token bot。
 
 ## 构建与测试
 
 ```sh
 pnpm run typecheck   # tsc --noEmit
 pnpm run build       # tsc → lib/
-pnpm test            # vitest（51 用例）
+pnpm test            # vitest 全量测试
 ```
 
 注：`telegram-e2e` 需要绑定 `127.0.0.1`，沙箱内会 `EPERM`；在宿主环境运行即可通过。
@@ -103,7 +117,7 @@ pnpm test            # vitest（51 用例）
 
 - Telegram 白名单是硬边界：只向 `allowedChatIds` 发送。
 - 通知默认不进模型上下文（纯外部副作用，不新增 `SessionEventMap` 成员）。
-- 凭证只存引用名，值经 `ctx.credentials.resolve` 每次操作解析，不落日志 / 线。
+- 凭证只存引用名，值在 Telegram bot 首次启动时经 `ctx.credentials.resolve` 解析，不落日志 / 线。
 
 ## 已知限制 / 后续
 

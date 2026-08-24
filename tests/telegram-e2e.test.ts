@@ -26,24 +26,35 @@ interface FakeServer {
   baseUrl: string
   sent: Array<Record<string, unknown>>
   pushUpdate: (u: FakeUpdate) => void
-  failNextGetMe: (count?: number) => void
+  failNextGetMe: (status?: number, count?: number) => void
+  failNextGetUpdates: (status?: number, count?: number) => void
+  getCallCount: (method: 'getMe' | 'getUpdates') => number
 }
 
 async function startFakeBotApi(): Promise<FakeServer> {
   const sent: Array<Record<string, unknown>> = []
   let pendingUpdates: FakeUpdate[] = []
-  let updateId = 0
   let getMeFailures = 0
+  let getMeFailureStatus = 502
+  let getUpdatesFailures = 0
+  let getUpdatesFailureStatus = 502
+  let getMeCalls = 0
+  let getUpdatesCalls = 0
 
   const server = createServer((req, res) => {
     const url = req.url ?? ''
     if (req.method === 'POST' && url.endsWith('/getMe')) {
+      getMeCalls += 1
       // The fetch bot calls getMe during start() to validate the token.
       if (getMeFailures > 0) {
         getMeFailures -= 1
-        res.statusCode = 502
+        res.statusCode = getMeFailureStatus
         res.setHeader('content-type', 'application/json')
-        res.end(JSON.stringify({ ok: false, error_code: 502, description: 'Bad Gateway' }))
+        res.end(JSON.stringify({
+          ok: false,
+          error_code: getMeFailureStatus,
+          description: getMeFailureStatus === 401 ? 'Unauthorized' : 'Bad Gateway',
+        }))
         return
       }
       res.setHeader('content-type', 'application/json')
@@ -57,6 +68,18 @@ async function startFakeBotApi(): Promise<FakeServer> {
       return
     }
     if (req.method === 'POST' && url.endsWith('/getUpdates')) {
+      getUpdatesCalls += 1
+      if (getUpdatesFailures > 0) {
+        getUpdatesFailures -= 1
+        res.statusCode = getUpdatesFailureStatus
+        res.setHeader('content-type', 'application/json')
+        res.end(JSON.stringify({
+          ok: false,
+          error_code: getUpdatesFailureStatus,
+          description: getUpdatesFailureStatus === 409 ? 'Conflict' : 'Bad Gateway',
+        }))
+        return
+      }
       // Long polling: return pending updates (or empty array).
       res.setHeader('content-type', 'application/json')
       res.end(JSON.stringify({ ok: true, result: pendingUpdates }))
@@ -92,8 +115,16 @@ async function startFakeBotApi(): Promise<FakeServer> {
     pushUpdate(u) {
       pendingUpdates.push(u)
     },
-    failNextGetMe(count = 1) {
+    failNextGetMe(status = 502, count = 1) {
+      getMeFailureStatus = status
       getMeFailures = count
+    },
+    failNextGetUpdates(status = 502, count = 1) {
+      getUpdatesFailureStatus = status
+      getUpdatesFailures = count
+    },
+    getCallCount(method) {
+      return method === 'getMe' ? getMeCalls : getUpdatesCalls
     },
   }
 }
@@ -148,6 +179,53 @@ describe('Telegram e2e (fake Bot API + real fetch bot)', () => {
     await waitFor(() => provider.isAdmitted(515151), 3000)
 
     expect(provider.isAdmitted(515151)).toBe(true)
+    await provider.stop()
+  })
+
+  it.each([502, 409])('recovers after an established getUpdates request returns %i', async (status) => {
+    const states: string[] = []
+    const bot = createFetchBot(
+      '123:FAKE_TOKEN',
+      fake.baseUrl,
+      { retryBaseMs: 5, retryMaxMs: 5 },
+      { random: () => 1 },
+    )
+    const provider = new TelegramProvider({
+      bot,
+      allowedChatIds: [],
+      autoAdmitOnStart: true,
+      onConnectionStateChange: ({ state }) => states.push(state),
+    })
+    await startPolling(provider)
+
+    fake.failNextGetUpdates(status)
+    fake.pushUpdate({
+      update_id: nextUpdateId(),
+      message: { chat: { id: 616161 }, text: '/start' },
+    })
+    await waitFor(() => provider.isAdmitted(616161), 3000)
+
+    expect(states).toContain('retrying')
+    expect(provider.connectionState).toBe('polling')
+    await provider.stop()
+  })
+
+  it('stops after a permanent getMe 401 without polling retries', async () => {
+    fake.failNextGetMe(401)
+    const bot = createFetchBot(
+      '123:FAKE_TOKEN',
+      fake.baseUrl,
+      { retryBaseMs: 5, retryMaxMs: 5 },
+      { random: () => 1 },
+    )
+    const provider = new TelegramProvider({ bot, allowedChatIds: [1] })
+
+    await expect(provider.start()).rejects.toMatchObject({ retryable: false, errorCode: 401 })
+    await new Promise((resolve) => setTimeout(resolve, 50))
+
+    expect(fake.getCallCount('getMe')).toBe(1)
+    expect(fake.getCallCount('getUpdates')).toBe(0)
+    expect(provider.connectionState).toBe('failed')
     await provider.stop()
   })
 

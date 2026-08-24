@@ -118,7 +118,7 @@ export class LocalNotificationService extends NotificationService {
     return this.bus.availableChannels
   }
 
-  /** Resolve the token and start telegram long polling (idempotent). */
+  /** Resolve the token and start Telegram polling without propagating startup failure. */
   async startTelegram(): Promise<void> {
     try {
       await this.telegram?.start()
